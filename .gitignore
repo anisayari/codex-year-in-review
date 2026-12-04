@@ -1,0 +1,10 @@
+# Personal exports stay local
+*.png
+!.agents/skills/codex-year-in-review/assets/terminal.png
+!.agents/skills/codex-year-in-review/assets/clock.png
+!preview.png
+*.jsonl
+*.jsonl.zst
+*.jsonl.gz
+*.sqlite*
+.DS_Store

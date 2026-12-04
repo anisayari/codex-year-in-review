@@ -1,0 +1,4 @@
+interface:
+  display_name: "Codex Year in Review"
+  short_description: "Turn local Codex activity into one shareable poster"
+  default_prompt: "Use $codex-year-in-review to make my anonymous year-in-review PNG and show it here."

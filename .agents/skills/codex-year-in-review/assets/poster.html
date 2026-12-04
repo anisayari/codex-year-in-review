@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; font-src data:; img-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+  <title>Codex Year in Review</title>
+  <style>
+    @font-face {
+      font-family: DM;
+      font-weight: 100 1000;
+      src: url("{{sans}}") format("woff2");
+    }
+    @font-face {
+      font-family: Space;
+      src: url("{{mono}}") format("woff2");
+    }
+    :root {
+      --paper: #060708;
+      --ink: #f7f8f6;
+      --mint: #59f79a;
+      --line: #bec2c0;
+      --subtle: #707777;
+    }
+    * { box-sizing: border-box; }
+    body, h1, h2, p, figure { margin: 0; }
+    body {
+      background: var(--paper);
+      color: var(--ink);
+      font-family: DM, Arial, sans-serif;
+      font-synthesis: none;
+      -webkit-font-smoothing: antialiased;
+    }
+    main {
+      width: 1122px;
+      height: 2048px;
+      padding: 0 45px;
+      background: linear-gradient(115deg,#090a0b,#040506 48%,#080b0c);
+    }
+    main > * + * { border-top: 2px solid var(--line); }
+    header, figcaption, .mix { display: flex; align-items: center; justify-content: space-between; }
+    header { height: 69px; text-transform: uppercase; font-size: 30px; font-weight: 810; letter-spacing: -.5px; }
+    h2 { font-size: 61px; font-weight: 840; line-height: 1.07; letter-spacing: -3px; }
+    [data-fit] { display: block; white-space: nowrap; }
+    .mono { font: 26px/1.26 Space, monospace; }
+    .mint { color: var(--mint); }
+
+    .hero, .peak { position: relative; isolation: isolate; overflow: clip; }
+    .hero { height: 435px; display: flex; flex-direction: column; justify-content: center; }
+    h1 { width: 57%; display: flex; flex-direction: column; font-weight: 880; }
+    .intro { font-size: 67px; line-height: 1.1; letter-spacing: -3.1px; }
+    .amount { font-size: 178px; line-height: .96; letter-spacing: -.048em; margin-left: -5px; }
+    .unit { font-size: 98px; line-height: .94; letter-spacing: -5px; }
+    .usage { width: 58%; font-size: 22px; color: #e3e5e3; margin-top: 13px; }
+    .machine {
+      position: absolute;
+      z-index: -1;
+      width: 487px;
+      top: -25px;
+      right: -24px;
+      mix-blend-mode: screen;
+      mask-image: radial-gradient(ellipse at center, black 63%, transparent 76%);
+    }
+
+    .grid { height: 284px; display: grid; grid-template-columns: 1fr 1fr; }
+    .metric { padding: 0 26px 0 0; display: flex; flex-direction: column; justify-content: center; position: relative; min-width: 0; }
+    .metric:nth-child(even) { padding: 0 0 0 44px; }
+    .metric:nth-child(even)::before {
+      position: absolute;
+      content: '';
+      width: 1px;
+      top: 16px;
+      bottom: 16px;
+      left: 0;
+      background: var(--subtle);
+    }
+    .metric:nth-child(n+3) { border-top: 1px solid var(--subtle); }
+    .metric b { font-size: 79px; line-height: 1; letter-spacing: -.053em; font-weight: 850; }
+    .metric span { margin-top: 2px; }
+
+    .code { height: 292px; padding-top: 16px; }
+    .edits { display: grid; grid-template-columns: 1fr 1fr; margin-top: 14px; }
+    .edits > div { display: flex; gap: 16px; align-items: baseline; min-width: 0; }
+    .edits > div + div { border-left: 1px solid var(--subtle); padding-left: 44px; }
+    .edits b { font-size: 75px; font-weight: 840; line-height: .98; letter-spacing: -.055em; min-width: 0; }
+    .edits span { flex-shrink: 0; font-size: 24px; }
+    .mix { justify-content: flex-start; gap: 26px; margin: 13px 0 10px; }
+    .mix strong { font-size: 40px; font-weight: 750; line-height: 1.13; letter-spacing: -.04em; }
+    .meter { height: 23px; border-radius: 20px; background: #454b52; }
+    .meter i { display: block; background: var(--mint); border-radius: inherit; height: 100%; }
+    .missing { margin-top: 26px; }
+    .missing b { display:block; font-size: 54px; letter-spacing: -1.7px; margin-bottom: 12px; }
+
+    .signature { height: 327px; padding-top: 19px; }
+    .keys { display: grid; grid-template-columns: 1fr 1fr; margin-top: 22px; }
+    .keys div { min-width: 0; }
+    .keys div + div { border-left: 1px solid var(--subtle); padding-left: 45px; }
+    kbd {
+      width: 416px;
+      height: 116px;
+      padding: 0 16px;
+      border: 4px solid currentColor;
+      border-radius: 23px;
+      color: #e6e9e9;
+      font: 69px/105px Space, monospace;
+      letter-spacing: 3px;
+      text-align: center;
+      -webkit-text-stroke: 1.5px currentColor;
+    }
+    .keys p { margin-top: 11px; font-size: 34px; }
+
+    .peak { height: 270px; display: flex; flex-direction: column; justify-content: center; }
+    .peak p { width: 62%; }
+    .eyebrow { font-size: 22px; text-transform: uppercase; letter-spacing: 1px; color: #cbd2d0; }
+    .peak b { width: 60%; font-size: 88px; letter-spacing: -.04em; line-height: 1.1; font-weight: 850; margin: 4px 0 8px; }
+    .clock { position: absolute; width: 443px; height: 295px; right: -26px; top: -13px; z-index: -1; }
+    .clock img { width: 100%; mix-blend-mode: screen; mask-image: radial-gradient(ellipse at center, black 63%, transparent 75%); }
+    .digits {
+      position: absolute;
+      left: 17%;
+      width: 67.5%;
+      top: 33.6%;
+      height: 33%;
+      display: flex;
+      gap: 4px;
+      align-items: center;
+      justify-content: center;
+      color: var(--mint);
+      font-size: 75px;
+      font-weight: 760;
+      line-height: 1;
+      font-variant-numeric: tabular-nums;
+      text-shadow: 0 0 14px #55ed9950;
+    }
+    .digits span { width: 61px; height: 90px; border-radius: 11px; background: linear-gradient(#212524,#090c0c); text-align: center; line-height: 88px; position: relative; }
+    .digits span::after { content: ''; position: absolute; left: 0; right: 0; top: 50%; height: 2px; background: #010404bb; }
+    .digits i { font-size: 57px; font-style: normal; transform: translateY(-4px); }
+    figure { height: 371px; border: 0; }
+    figcaption { height: 49px; align-items: baseline; }
+    figcaption b { font-size: 39px; font-weight: 760; letter-spacing: -1.6px; }
+    figcaption .mono { font-size: 23px; color:#c4c9c7; max-width: 62%; }
+    svg { display: block; width: 100%; }
+    svg text { fill: #cbd2cf; font: 21px Space, monospace; }
+    [hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <header><span>Codex Year in Review</span><span>{{date}}</span></header>
+    <section class="hero">
+      <img class="machine" alt="" src="{{machine}}">
+      <h1><span class="intro" data-fit>{{intro}}</span><span class="amount mint" data-fit>{{amount}}</span><span class="unit">{{unit}}.</span></h1>
+      <p class="usage mono" data-fit>{{usage}}</p>
+    </section>
+    <section class="grid">
+      <div class="metric"><b data-fit>{{projects}}</b><span class="mono">{{projectLabel}}</span></div>
+      <div class="metric"><b data-fit>{{prompts}}</b><span class="mono">{{promptLabel}}</span></div>
+      <div class="metric"><b data-fit>{{days}}</b><span class="mono">{{dayLabel}}</span></div>
+      <div class="metric"><b data-fit>{{streak}}</b><span class="mono">longest streak</span></div>
+    </section>
+    <section class="code">
+      <h2>Code changes</h2>
+      <div {{codeHidden}}>
+        <div class="edits">
+          <div><b data-fit class="mint">{{added}}</b><span class="mono">lines added</span></div>
+          <div><b data-fit>{{removed}}</b><span class="mono">lines removed</span></div>
+        </div>
+        <div class="mix"><strong>{{language}}</strong><span class="mono">{{shareLabel}}</span></div>
+        <div class="meter" {{meterHidden}}><i style="width: {{share}}%"></i></div>
+      </div>
+      <div class="missing" {{missingHidden}}><b>Line counts unavailable</b><p class="mono">No successful code patches found in this history.</p></div>
+    </section>
+    <section class="signature">
+      <h2>{{title}}</h2>
+      <div class="keys">
+        <div><kbd class="mint" data-fit>{{first}}</kbd><p class="mono">{{firstCount}}</p></div>
+        <div><kbd data-fit>{{second}}</kbd><p class="mono">{{secondCount}}</p></div>
+      </div>
+    </section>
+    <section class="peak">
+      <div class="clock"><img src="{{clock}}" alt=""><div class="digits">{{clockDigits}}</div></div>
+      <p class="eyebrow mono">Your busiest hour</p><b data-fit class="mint">{{peak}}</b>
+      <p class="mono" data-fit>{{peakLabel}}</p>
+    </section>
+    <figure>
+      <figcaption><b>Prompts by hour</b><span class="mono" data-fit>24 hours · {{zone}}</span></figcaption>
+      {{histogram}}
+    </figure>
+  </main>
+  <script>
+    document.fonts.ready.then(() => {
+      for (const element of document.querySelectorAll('[data-fit]')) {
+        let size = parseFloat(getComputedStyle(element).fontSize);
+        while (element.scrollWidth > element.clientWidth + 1 && size > 16) {
+          size -= 1;
+          element.style.fontSize = size + 'px';
+        }
+      }
+    });
+  </script>
+</body>
+</html>
