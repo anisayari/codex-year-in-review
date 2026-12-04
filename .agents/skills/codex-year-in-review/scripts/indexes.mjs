@@ -90,7 +90,9 @@ export function readMissingItems(home, review, onProgress = () => {}) {
     }
     const missing = [...ids].filter(id => {
       const t = review.thread(id);
-      return !t.covered && t.created < review.end && (!t.updated || t.updated >= review.start);
+      // The state database can lag behind thread_items across New Year.
+      // Let the item timestamps below decide what falls inside this year.
+      return !t.covered && t.created < review.end;
     });
     const base = 'SELECT thread_id,turn_id,item_id,created_at_ms,item_json FROM thread_items ';
     const inPeriod = ' AND created_at_ms >= ? AND created_at_ms < ?';
@@ -111,12 +113,15 @@ export function readMissingItems(home, review, onProgress = () => {}) {
           starts.set(row.turn_id, started);
         }
       }
-      const copied = row => Math.min(row.created_at_ms, starts.get(row.turn_id) || Infinity) + 1000 < thread.created;
+      const copied = row => thread.turns?.get(row.turn_id)?.copied ||
+        Math.min(row.created_at_ms, starts.get(row.turn_id) || Infinity) + 1000 < thread.created;
       for (const row of users.iterate(id, review.start, review.end)) {
         if (copied(row)) continue;
         const item = parseItem(row, review);
+        const turn = thread.turns?.get(row.turn_id);
         if (item) review.prompt(thread, row.created_at_ms, messageText(item), {
-          id: row.item_id, client: item.clientId, turn: row.turn_id, started: starts.get(row.turn_id), source: 'index',
+          id: row.item_id, client: item.clientId, turn: row.turn_id, source: 'index',
+          started: turn?.started ?? starts.get(row.turn_id), trigger: turn?.trigger,
         });
       }
       for (const row of patches.iterate(id, review.start, review.end)) {

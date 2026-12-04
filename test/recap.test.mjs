@@ -13,6 +13,8 @@ const local = (day, hour = 12) => new Date(year, 0, day, hour).getTime();
 const iso = stamp => new Date(stamp).toISOString();
 const event = (stamp, payload) => ({ timestamp: iso(stamp), type: 'event_msg', payload });
 const user = (when, message) => event(when, { type: 'user_message', message });
+const turn = (when, turn_id, started_at_ms = when, turn_trigger = 'composer') =>
+  event(when, {type:'task_started', turn_id, started_at_ms, turn_attribution:{turn_trigger}});
 const counter = (when, total, last) => event(when, {
   type: 'token_count',
   info: {total_token_usage: {total_tokens: total}, last_token_usage: {total_tokens: last}},
@@ -33,10 +35,10 @@ async function fixture(t) {
     assert.ok(basename(home).startsWith('review-fixture-'));
     await rm(home, {recursive: true, force: true});
   });
-  async function log(file, records) {
+  async function log(file, records, tail = '') {
     const path = join(home, file);
     await mkdir(dirname(path), {recursive:true});
-    const bytes = Buffer.from(records.map(record => JSON.stringify(record)).join('\n'));
+    const bytes = Buffer.from(records.map(record => JSON.stringify(record)).join('\n') + tail);
     await writeFile(path, file.endsWith('.zst') ? zstdCompressSync(bytes) : bytes);
   }
   return {home, log};
@@ -193,23 +195,32 @@ test('excludes inherited counters and copied actions but keeps actual work by ag
   assert.equal(stats.added, 4);
 });
 
-test('joins rotated archives with a later state timestamp and segment IDs in the index and CLI', async t => {
-  const {home, log} = await fixture(t);
+function rotation() {
   const id = '11111111-2222-4333-8444-555555555555';
   const segment = '11111111-2222-4333-8444-666666666666';
   const first = local(7, 23);
   const next = local(8);
+  return {
+    id, segment, first, next,
+    original: 'archived_sessions/rollout-2025-01-07-' + id + '.jsonl.zst',
+    name: 'rollout-2025-01-08-' + id + '_' + segment + '.jsonl',
+    resume: meta(id, next, {history_base: {thread_id: id}}),
+  };
+}
+
+test('joins rotated archives with a later state timestamp and segment IDs in the index and CLI', async t => {
+  const {home, log} = await fixture(t);
+  const {id, segment, first, next, original, name, resume} = rotation();
   indexThreads(home, [[id, next, next + 100, 0, 'cli']]);
-  await log('archived_sessions/rollout-2025-01-07-' + id + '.jsonl.zst', [
+  await log(original, [
     meta(id, first), user(first, 'first request'), counter(first + 1, 31, 31),
   ]);
   const continuation = [
-    meta(id, next, {history_base: {thread_id: id}}),
+    resume,
     user(next, 'second request'), counter(next + 1, 42, 11), response(next + 2, 'new', 14),
     event(next + 3, {type:'task_started', turn_attribution:{turn_trigger:'automation_heartbeat_scheduled'}}),
     user(next + 3, 'weekly summary'),
   ];
-  const name = 'rollout-2025-01-08-' + id + '_' + segment + '.jsonl';
   await log('sessions/' + name, continuation);
   await log('archived_sessions/' + name + '.zst', continuation);
   const db = itemIndex(home);
@@ -317,4 +328,183 @@ test('counts a delayed CLI submission at its send time without losing a repeated
   assert.equal(stats.days, 1);
   assert.equal(stats.hours[23], 2);
   assert.equal(stats.hours[0], 0);
+});
+
+test('carries the raw counter across segments, including identical snapshots and genuine resets', async t => {
+  const {id, first, next, original, name, resume} = rotation();
+  for (const [label, readings, expected] of [
+    ['same snapshot before the new turn', [[31, 31], [42, 11]], 42],
+    ['missing intermediate snapshot', [[51, 11]], 51],
+    ['smaller fresh counter', [[6, 6], [14, 8]], 45],
+    ['larger fresh counter', [[50, 50]], 81],
+  ]) {
+    const {home, log} = await fixture(t);
+    await log(original, [meta(id, first), user(first, 'first request'), counter(first + 1, 31, 31)]);
+    const records = [resume, ...readings.map(([total, last], i) => counter(next + i, total, last))];
+    await log('sessions/' + name, records);
+    await log('archived_sessions/' + name + '.zst', records);
+    assert.equal((await collect(home, year)).stats.tokens, expected, label);
+  }
+});
+
+test('a named response at a rotation boundary can describe the final legacy snapshot', async t => {
+  const {home, log} = await fixture(t);
+  const {id, first, next, original, name, resume} = rotation();
+  await log(original, [meta(id, first), user(first, 'first request'), counter(first + 1, 31, 31)]);
+  const old = response(next, 'prior', 31);
+  old.payload.thread_token_usage = {total_tokens:31};
+  await log('sessions/' + name, [resume, old, response(next + 1, 'fresh', 11)]);
+  assert.equal((await collect(home, year)).stats.tokens, 42);
+});
+
+test('the carried counter stays independent of the subtotal for the requested year', async t => {
+  const {home, log} = await fixture(t);
+  const {id, next, name, resume} = rotation();
+  const jan = local(1, 0);
+  await log('archived_sessions/rollout-2024-12-31-' + id + '.jsonl.zst', [
+    meta(id, jan - 10000), counter(jan - 5000, 800, 800),
+    user(jan, 'first request'), counter(jan + 1, 830, 30),
+  ]);
+  await log('sessions/' + name, [resume, counter(next, 830, 30), counter(next + 1, 841, 11)]);
+  assert.equal((await collect(home, year)).stats.tokens, 41);
+});
+
+test('SQLite recovery keeps the known trigger of an automated turn in a readable segment', async t => {
+  const {home, log} = await fixture(t);
+  const {id, first, next, original, name, resume} = rotation();
+  await log(original, [
+    meta(id, first), turn(first, 'first'), user(first + 1, 'first request'),
+    turn(first + 1000, 'auto', first + 1000, 'automation_heartbeat_scheduled'),
+    user(first + 1001, 'weekly summary'),
+  ]);
+  await log('sessions/' + name, [resume, turn(next, 'second'), user(next + 1, 'second request')],
+    '\n{"type":"event_msg","payload":{"type":"user_message"');
+  const db = itemIndex(home);
+  const put = db.prepare('INSERT INTO thread_items VALUES(?,?,?,?,?,?)');
+  put.run(id, 'auto', 'a', first + 1001, 'userMessage', JSON.stringify({text:'weekly summary'}));
+  put.run(id, 'second', 'b', next + 2, 'fileChange', JSON.stringify({
+    status:'completed', changes:[{path:'example.py',kind:{type:'add'},diff:'saved'}],
+  }));
+  db.close();
+  const {stats, warnings} = await collect(home, year);
+  assert.ok(warnings.some(w => w.includes('incomplete')));
+  assert.equal(stats.prompts, 2);
+  assert.equal(stats.added, 1);
+});
+
+test('an in-year SQLite item wins over a stale last-update timestamp', async t => {
+  const {home, log} = await fixture(t);
+  const jan = local(1, 0);
+  indexThreads(home, [['stale', jan - 300000, jan - 60000, 50, 'cli']]);
+  const db = itemIndex(home);
+  const put = db.prepare('INSERT INTO thread_items VALUES(?,?,?,?,?,?)');
+  put.run('stale', 'fresh', 'a', jan + 1000, 'userMessage', JSON.stringify({text:'new request'}));
+  put.run('stale', 'fresh', 'b', jan + 2000, 'fileChange', JSON.stringify({
+    status:'completed', changes:[{path:'example.rs',kind:{type:'add'},diff:'new line'}],
+  }));
+  db.close();
+  await log('history.jsonl', [{session_id:'other', ts:local(2) / 1000, text:'another request'}]);
+  const {stats} = await collect(home, year);
+  assert.equal(stats.prompts, 2);
+  assert.equal(stats.added, 1);
+  assert.equal(stats.tokens, 0);
+});
+
+test('a continuation with no original file can still recover older indexed items', async t => {
+  const {home, log} = await fixture(t);
+  const {id, segment, first, next, name, resume} = rotation();
+  indexThreads(home, [[id, first, next + 1000, 0, 'cli']]);
+  await log('sessions/' + name, [resume, turn(next, 'new'), user(next + 1, 'second request')]);
+  const db = itemIndex(home);
+  db.prepare('INSERT INTO thread_items VALUES(?,?,?,?,?,?)')
+    .run(segment, 'old', 'a', first + 1, 'userMessage', JSON.stringify({text:'first request'}));
+  db.close();
+  const {stats} = await collect(home, year);
+  assert.equal(stats.prompts, 2);
+  assert.equal(stats.days, 2);
+});
+
+test('a replayed turn cannot add the same unnumbered patch twice across a rotation', async t => {
+  const {home, log} = await fixture(t);
+  const {id, first, next, original, name, resume} = rotation();
+  const edit = (when, content) => event(when, {
+    type:'patch_apply_end', success:true, changes:{'file.py':{type:'add',content}},
+  });
+  await log(original, [
+    meta(id, first), turn(first, 'old'), user(first + 1, 'first request'), edit(first + 2, 'a\nb\n'),
+  ]);
+  await log('sessions/' + name, [
+    resume, turn(next, 'old', first), user(next + 1, 'first request'), edit(next + 2, 'a\nb\n'),
+    // New work on a still-running turn and a repeated edit on another turn both count.
+    edit(next + 3, 'c\nd\n'), turn(next + 10, 'new'), user(next + 11, 'again'), edit(next + 12, 'a\nb\n'),
+  ]);
+  const {stats} = await collect(home, year);
+  assert.equal(stats.added, 6);
+  assert.equal(stats.prompts, 2);
+});
+
+test('a rotation can reissue a historical turn under new IDs without replaying its work', async t => {
+  const {home, log} = await fixture(t);
+  const {id, first, next, original, name, resume} = rotation();
+  const change = (when, call_id) => event(when, {
+    type:'patch_apply_end', call_id, success:true, changes:{'file.py':{type:'add',content:'one\ntwo\n'}},
+  });
+  await log(original, [
+    meta(id, first), turn(first, 'old'), user(first + 1, 'first request'),
+    change(first + 2, 'call_first'), response(first + 3, 'original', 18),
+  ]);
+  const records = [
+    resume, turn(next, 'copy', first), user(next + 1, 'first request'),
+    change(next + 2, 'call_copy'), response(next + 3, 'reissued', 18),
+    turn(next + 100, 'new'), user(next + 101, 'new request'), response(next + 102, 'fresh', 7),
+  ];
+  await log('sessions/' + name, records);
+  await log('archived_sessions/' + name + '.zst', records);
+  const {stats} = await collect(home, year);
+  assert.equal(stats.prompts, 2);
+  assert.equal(stats.added, 2);
+  assert.equal(stats.tokens, 25);
+});
+
+test('a December CLI send saved in January affects only the sending year, including words and projects', async t => {
+  const {home, log} = await fixture(t);
+  const jan = local(1, 0);
+  const sent = jan - 5000;
+  const text = 'fix teh teh the';
+  await log('sessions/late.jsonl', [
+    meta('late', jan - 90000), turn(sent, 'first'), user(jan + 40000, text),
+  ]);
+  await log('sessions/new.jsonl', [meta('new', local(2), {cwd:'/second'}), user(local(2), 'new request')]);
+  const history = [{session_id:'late', ts:sent / 1000, text}];
+  await log('history.jsonl', history);
+  await log('imported-from-mac/history.jsonl', history);
+  const prior = (await collect(home, year - 1)).stats;
+  const current = (await collect(home, year)).stats;
+  assert.deepEqual([prior.prompts, current.prompts], [1, 1]);
+  assert.equal(prior.hours[23], 1);
+  assert.equal(prior.signature.title, 'Your signature typo');
+  assert.equal(current.hours[0], 0);
+  assert.equal(current.projects, 1);
+  assert.equal(current.days, 1);
+  assert.equal(current.signature.title, 'Day shift or night shift?');
+});
+
+test('SQLite-only delayed sends pair in chronological order across imported histories', async t => {
+  const {home, log} = await fixture(t);
+  const jan = local(1, 0);
+  const db = itemIndex(home);
+  db.exec('CREATE TABLE thread_turns(thread_id TEXT, turn_id TEXT, started_at_ms INTEGER)');
+  const begin = db.prepare('INSERT INTO thread_turns VALUES(?,?,?)');
+  const put = db.prepare('INSERT INTO thread_items VALUES(?,?,?,?,?,?)');
+  for (const [id, start, saved] of [['old', jan - 10000, jan + 60000], ['new', jan + 62000, jan + 63000]]) {
+    begin.run('late', id, start);
+    put.run('late', id, id, saved, 'userMessage', JSON.stringify({text:'continue'}));
+  }
+  db.close();
+  const cli = when => ({session_id:'late', ts:when / 1000, text:'continue'});
+  await log('history.jsonl', [cli(jan + 62000)]);
+  await log('imported-from-mac/history.jsonl', [cli(jan - 10000), cli(jan + 62000)]);
+  const {stats} = await collect(home, year);
+  assert.equal(stats.prompts, 1);
+  assert.equal(stats.hours[0], 1);
 });

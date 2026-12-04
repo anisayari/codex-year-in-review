@@ -122,6 +122,7 @@ async function scanSession({file, fileId, segment}, review) {
   let previous;
   let legacyTotal = 0;
   let continuation = false;
+  let priorStarts;
   let hasMessages = false;
   let copiedBefore = thread.created - 1000;
   const rawMessages = [];
@@ -129,6 +130,17 @@ async function scanSession({file, fileId, segment}, review) {
   const fallback = new Map();
   const structured = new Set();
   const structuredTurns = new Set();
+  const patchOccurrences = new Map();
+
+  // Replayed legacy patches can have new timestamps and no call ID. Use the
+  // actual diff and its occurrence within the turn, preserving repeated edits.
+  function legacyPatchId(turnId, changes) {
+    if (!turnId || !changes) return;
+    const key = turnId + '/' + digest(JSON.stringify(changes));
+    const n = (patchOccurrences.get(key) ?? 0) + 1;
+    patchOccurrences.set(key, n);
+    return 'turn/' + key + '/' + n;
+  }
 
   function counter(info, time) {
     if (!info) return;
@@ -141,7 +153,10 @@ async function scanSession({file, fileId, segment}, review) {
         const priorUsage = continuation || thread.inherited || (thread.created && thread.created < review.start);
         delta = priorUsage ? last : total;
       } else {
-        delta = total >= previous ? total - previous : last || total;
+        // A reset can start above the prior value if the first request is large.
+        // An identical cumulative snapshot still contributes zero.
+        const reset = total < previous || (total > previous && total === last);
+        delta = reset ? last || total : total - previous;
       }
       previous = total;
     }
@@ -164,11 +179,16 @@ async function scanSession({file, fileId, segment}, review) {
       const birth = timestamp(data.timestamp ?? event.timestamp) || thread.created;
       thread.created = thread.created ? Math.min(thread.created, birth) : birth;
       continuation = Boolean(data.history_base);
-      if (continuation && segment) {
-        // An archived copy of a segment must start from the same legacy subtotal.
+      if (continuation) {
+        if (thread.turns) priorStarts = new Set([...thread.turns.values()].map(item => item.started));
+        // The raw counter and the in-year subtotal can differ after a reset
+        // or a year boundary. Archive copies need the same starting pair.
+        const key = segment ?? birth;
         thread.segmentBases ??= new Map();
-        if (!thread.segmentBases.has(segment)) thread.segmentBases.set(segment, thread.cumulative);
-        legacyTotal = thread.segmentBases.get(segment);
+        if (!thread.segmentBases.has(key)) {
+          thread.segmentBases.set(key, {previous:thread.lastCounter, legacyTotal:thread.cumulative});
+        }
+        ({previous, legacyTotal} = thread.segmentBases.get(key));
       }
       copiedTurn = false;
       thread.inherited ||= Boolean(data.forked_from_id || data.parent_thread_id || data.source?.subagent);
@@ -179,10 +199,20 @@ async function scanSession({file, fileId, segment}, review) {
     if (!Number.isFinite(time) || (data.thread_id && data.thread_id !== thread.id && data.thread_id !== segment)) return;
     if (event.type === 'event_msg' && data.type === 'task_started') {
       turn = data.turn_id;
-      started = timestamp(data.started_at_ms ?? data.started_at);
-      copiedTurn = Boolean(started && started + 1000 < thread.created);
-      thread.inherited ||= copiedTurn;
+      const known = thread.turns?.get(turn);
+      started = timestamp(data.started_at_ms ?? data.started_at) || known?.started;
+      const inherited = Boolean(started && started + 1000 < thread.created);
+      // Reissued turns can have new IDs but retain the original start time.
+      // A stable turn ID can also be continuing genuine work across files.
+      const reissued = turn && !known && started && started < copiedBefore && priorStarts?.has(started);
+      copiedTurn = Boolean(inherited || known?.copied || reissued);
+      thread.inherited ||= inherited;
       trigger = data.turn_attribution?.turn_trigger;
+      if (trigger === undefined) trigger = known?.trigger;
+      if (turn) {
+        thread.turns ??= new Map();
+        thread.turns.set(turn, {started, trigger, copied:copiedTurn});
+      }
       return;
     }
     if (copiedTurn) return;
@@ -199,7 +229,7 @@ async function scanSession({file, fileId, segment}, review) {
         // Some archives change from cumulative events to per-response records midway.
         // A cumulative event may have arrived just before the same named response.
         const duplicate = cumulative && previous === cumulative ? amount : 0;
-        thread.beforeResponses = Math.max(thread.cumulative, legacyTotal - duplicate);
+        thread.beforeResponses = Math.max(0, Math.max(thread.cumulative, legacyTotal) - duplicate);
         thread.ownCounter = cumulative === amount;
       }
       review.response(thread, id, amount);
@@ -222,7 +252,8 @@ async function scanSession({file, fileId, segment}, review) {
         if (id) structured.add(id);
         if (currentTurn) structuredTurns.add(currentTurn);
         if (item ? isComplete(item.status) : data.success === true) {
-          review.patch(thread, time, id, structuredChanges(item?.changes ?? data.changes));
+          const changes = item?.changes ?? data.changes;
+          review.patch(thread, time, id ?? legacyPatchId(currentTurn, changes), structuredChanges(changes));
         }
       }
       return;
@@ -250,8 +281,12 @@ async function scanSession({file, fileId, segment}, review) {
     return /"name"\s*:\s*"(?:[^"]*\.)?apply_patch"/.test(prefix);
   }
   const complete = await readLines(file, review, record, relevant);
-  thread.covered = (thread.covered ?? true) && complete;
-  thread.cumulative = Math.max(thread.cumulative, legacyTotal);
+  // A readable continuation alone does not cover the missing original file.
+  thread.covered = (thread.covered ?? !continuation) && complete;
+  if (legacyTotal >= thread.cumulative) {
+    thread.cumulative = legacyTotal;
+    if (previous !== undefined) thread.lastCounter = previous;
+  }
   if (!hasMessages) {
     for (const entry of rawMessages) review.prompt(thread, entry.time, entry.text, { ...entry, source: 'message' });
   }

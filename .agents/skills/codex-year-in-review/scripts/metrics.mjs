@@ -32,6 +32,23 @@ function longestStreak(days) {
   return longest;
 }
 
+// CLI history has coarse timestamps. A send can precede its persisted item
+// by an entire turn, including across midnight on December 31.
+const CLOCK_SKEW_MS = 5500;
+
+function promptTimes({items, sends}) {
+  if (!sends) return items.map(item => item.time);
+  const pending = items.toSorted((a, b) => a.time - b.time);
+  const times = [...sends].sort((a, b) => a - b);
+  // Match each send to at most one saved item, regardless of import order.
+  for (const time of times) {
+    const match = pending.findIndex(item =>
+      time >= (item.started || item.time) - CLOCK_SKEW_MS && time < item.time + CLOCK_SKEW_MS);
+    if (match >= 0) pending.splice(match, 1);
+  }
+  return times.concat(pending.map(item => item.time));
+}
+
 function isPersonal(meta, trigger, client) {
   if (meta.source && typeof meta.source !== 'string') return false;
   if (/subagent|guardian|automation|^exec$/i.test(meta.source ?? '')) return false;
@@ -49,14 +66,13 @@ export class Review {
     this.year = year;
     this.start = new Date(year, 0, 1).getTime();
     this.end = Math.min(now, new Date(year + 1, 0, 1).getTime());
+    this.historyStart = this.start;
     this.threads = new Map();
     this.aliases = new Map();
     this.projects = null;
-    this.workspaces = new Set();
-    this.words = new Map();
     this.responses = new Map();
     this.prompts = new Set();
-    this.messageTimes = new Map();
+    this.messages = new Map();
     this.actions = new Set();
     this.codeByLanguage = new Map();
     this.warnings = new Set();
@@ -88,7 +104,10 @@ export class Review {
   }
 
   prompt(thread, time, text, { id, client, trigger, turn, started, source } = {}) {
-    if (!this.contains(time) || !isPersonal(thread, trigger, client)) return;
+    const cli = source === 'history';
+    const inYear = this.contains(time);
+    if (!inYear && !(cli && time >= this.historyStart && time < this.start)) return;
+    if (!isPersonal(thread, trigger, client)) return;
     const message = personalText(text);
     if (!message) return;
     const hash = digest(message.replace(/\s+/g, ' '));
@@ -96,27 +115,25 @@ export class Review {
     const identity = client ? client + '/' + hash : id && thread.id + '/' + id + '/' + hash;
     const event = turn && thread.id + '/' + turn + '/' + hash;
     if ((identity && this.prompts.has(identity)) || (event && this.prompts.has(event))) return;
-    const times = this.messageTimes.get(key) ?? [];
-    if (source === 'history') {
-      // A CLI send can precede its persisted item by minutes. Pair each send once,
-      // keeping its original timestamp even if the item arrived after midnight.
-      const stamp = 'cli/' + key + '/' + time;
-      if (this.prompts.has(stamp)) return;
-      this.prompts.add(stamp);
-      const match = times.find(old => old.source !== 'history' &&
-        time >= (old.started || old.time) - 5500 && time < old.time + 5500);
-      if (match) {
-        match.source = source;
-        match.time = time;
-        return;
-      }
-    } else if (times.some(old => old.time === time || (old.source !== source && Math.abs(time - old.time) < 5500))) return;
+    let group = this.messages.get(key);
+    if (!group) {
+      if (!inYear) return;
+      // Retain only public vocabulary counts, never the prompt text.
+      group = {thread, words: new Map(), items: []};
+      countWords(group.words, message);
+      this.messages.set(key, group);
+    }
+    if (cli) {
+      group.sends ??= new Set();
+      group.sends.add(time);
+      return;
+    }
+    if (group.items.some(old => old.time === time ||
+        (old.source !== source && Math.abs(time - old.time) < CLOCK_SKEW_MS))) return;
     if (identity) this.prompts.add(identity);
     if (event) this.prompts.add(event);
-    times.push({ time, started, source });
-    this.messageTimes.set(key, times);
-    if (thread.workspace) this.workspaces.add(thread.workspace);
-    countWords(this.words, message);
+    group.items.push({time, started, source});
+    this.historyStart = Math.min(this.historyStart, (started || time) - CLOCK_SKEW_MS);
   }
 
   patch(thread, time, id, changes) {
@@ -137,15 +154,23 @@ export class Review {
   }
 
   finish() {
-    // Bin activity only after CLI history has supplied the original send times.
+    // Apply the same reconciled send dates to every prompt-derived metric.
     const hours = Array(24).fill(0);
     const days = new Set();
-    for (const entries of this.messageTimes.values()) {
-      for (const {time} of entries) {
+    const workspaces = new Set();
+    const words = new Map();
+    for (const group of this.messages.values()) {
+      let count = 0;
+      for (const time of promptTimes(group)) {
+        if (!this.contains(time)) continue;
+        count++;
         const date = new Date(time);
         hours[date.getHours()]++;
         days.add(calendarDay(date));
       }
+      if (!count) continue;
+      if (group.thread.workspace) workspaces.add(group.thread.workspace);
+      for (const [word, n] of group.words) words.set(word, (words.get(word) ?? 0) + n * count);
     }
     const prompts = hours.reduce((sum, n) => sum + n, 0);
     if (!prompts) {
@@ -180,14 +205,14 @@ export class Review {
       year: this.year,
       through: new Date(this.end - 1),
       tokens,
-      projects: this.projects ?? (this.workspaces.size || null),
+      projects: this.projects ?? (workspaces.size || null),
       projectLabel: this.projects === null ? 'workspaces used' : 'projects registered',
       prompts,
       days: days.size,
       streak: longestStreak(days),
       added, removed, topLanguage,
       share: most ? most / added : 0,
-      signature: signature(this.words, hours, prompts),
+      signature: signature(words, hours, prompts),
       hours,
       peak: hours.indexOf(Math.max(...hours)),
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'local time',
