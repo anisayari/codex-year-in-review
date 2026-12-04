@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
-import { constants, existsSync } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -33,9 +33,13 @@ export function findBrowser(explicit) {
   return path;
 }
 
-export async function render(stats, output, browser) {
+export function checkOutput(output) {
   if (extname(output).toLowerCase() !== '.png') throw new Error('Choose an output path ending in .png.');
   if (existsSync(output)) throw new Error('The PNG already exists. Choose a new --output path.');
+}
+
+export async function render(stats, output, browser) {
+  checkOutput(output);
   const html = await poster(stats);
   const tempRoot = await realpath(tmpdir());
   const dir = await mkdtemp(join(tempRoot, 'codex-year-'));
@@ -55,11 +59,14 @@ export async function render(stats, output, browser) {
       throw new Error('Headless PNG export failed (' + (error.code ?? 'browser error') + '). Try --browser with another Chromium executable.');
     }
     const png = await readFile(screenshot);
-    if (png.length < 40000 || png.toString('ascii', 1, 4) !== 'PNG' || png.readUInt32BE(16) !== 1122 || png.readUInt32BE(20) !== 2048) {
+    // A truncated capture can have the expected dimensions but no final IEND chunk.
+    if (png.length < 40000 || !png.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) ||
+        png.readUInt32BE(16) !== 1122 || png.readUInt32BE(20) !== 2048 ||
+        !png.subarray(-12).equals(Buffer.from('0000000049454e44ae426082', 'hex'))) {
       throw new Error('The browser produced an incomplete poster. Try a different --browser path.');
     }
     await mkdir(dirname(output), { recursive: true });
-    await copyFile(screenshot, output, constants.COPYFILE_EXCL);
+    await writeFile(output, png, { flag: 'wx', mode: 0o600 });
   } finally {
     if (dirname(dir) === tempRoot && basename(dir).startsWith('codex-year-')) {
       await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
