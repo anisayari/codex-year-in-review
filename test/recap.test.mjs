@@ -42,6 +42,20 @@ async function fixture(t) {
   return {home, log};
 }
 
+function indexThreads(home, rows) {
+  const db = new DatabaseSync(join(home, 'state_5.sqlite'));
+  db.exec('CREATE TABLE threads(id TEXT, created_at_ms INTEGER, updated_at_ms INTEGER, tokens_used INTEGER, source TEXT)');
+  const add = db.prepare('INSERT INTO threads VALUES(?,?,?,?,?)');
+  for (const row of rows) add.run(...row);
+  db.close();
+}
+
+function itemIndex(home) {
+  const db = new DatabaseSync(join(home, 'thread_history_1.sqlite'));
+  db.exec('CREATE TABLE thread_items(thread_id TEXT, turn_id TEXT, item_id TEXT, created_at_ms INTEGER, item_type TEXT, item_json TEXT)');
+  return db;
+}
+
 test('reconciles archives, CLI history, agents and counter resets without exposing messages', async t => {
   const {home, log} = await fixture(t);
   const a = local(1, 23);
@@ -131,8 +145,7 @@ test('uses local calendar boundaries, mixed event formats and the read-only SQLi
     state.prepare('INSERT INTO projects VALUES(?,?)').run(id,ms);
   }
   state.close();
-  const items = new DatabaseSync(join(home,'thread_history_1.sqlite'));
-  items.exec('CREATE TABLE thread_items(thread_id TEXT, turn_id TEXT, item_id TEXT, created_at_ms INTEGER, item_type TEXT, item_json TEXT)');
+  const items = itemIndex(home);
   const put = items.prepare('INSERT INTO thread_items VALUES(?,?,?,?,?,?)');
   put.run('missing','turn','m',b,'userMessage',JSON.stringify({content:[{type:'text',text:'Write the example'}]}));
   put.run('missing','turn','f',b,'fileChange',JSON.stringify({status:'completed',changes:[{path:'demo.ts',kind:{type:'add'},diff:'x'}]}));
@@ -178,4 +191,130 @@ test('excludes inherited counters and copied actions but keeps actual work by ag
   assert.equal(stats.prompts, 1);
   assert.equal(stats.tokens, 230);
   assert.equal(stats.added, 4);
+});
+
+test('joins rotated archives with a later state timestamp and segment IDs in the index and CLI', async t => {
+  const {home, log} = await fixture(t);
+  const id = '11111111-2222-4333-8444-555555555555';
+  const segment = '11111111-2222-4333-8444-666666666666';
+  const first = local(7, 23);
+  const next = local(8);
+  indexThreads(home, [[id, next, next + 100, 0, 'cli']]);
+  await log('archived_sessions/rollout-2025-01-07-' + id + '.jsonl.zst', [
+    meta(id, first), user(first, 'first request'), counter(first + 1, 31, 31),
+  ]);
+  const continuation = [
+    meta(id, next, {history_base: {thread_id: id}}),
+    user(next, 'second request'), counter(next + 1, 42, 11), response(next + 2, 'new', 14),
+    event(next + 3, {type:'task_started', turn_attribution:{turn_trigger:'automation_heartbeat_scheduled'}}),
+    user(next + 3, 'weekly summary'),
+  ];
+  const name = 'rollout-2025-01-08-' + id + '_' + segment + '.jsonl';
+  await log('sessions/' + name, continuation);
+  await log('archived_sessions/' + name + '.zst', continuation);
+  const db = itemIndex(home);
+  db.prepare('INSERT INTO thread_items VALUES(?,?,?,?,?,?)')
+    .run(segment, 'auto', 'm', next + 3, 'userMessage', JSON.stringify({text:'weekly summary'}));
+  db.close();
+  await log('history.jsonl', [{session_id:segment, ts:next / 1000, text:'second request'}]);
+  const {stats} = await collect(home, year);
+  assert.equal(stats.prompts, 2);
+  assert.equal(stats.hours[23], 1);
+  assert.equal(stats.streak, 2);
+  assert.equal(stats.tokens, 31 + 11 + 14);
+});
+
+test('skips inherited subagent totals when only a serialized source survives in state', async t => {
+  const {home, log} = await fixture(t);
+  const when = local(8);
+  await log('sessions/parent.jsonl', [meta('parent', when), user(when, 'hello'), counter(when, 24, 24)]);
+  const source = JSON.stringify({subagent:{thread_spawn:{parent_thread_id:'parent'}}});
+  indexThreads(home, [['child', when, when + 100, 98, source]]);
+  const {stats, warnings} = await collect(home, year);
+  assert.equal(stats.tokens, 24);
+  assert.ok(warnings.length);
+});
+
+test('a response shared by threads cannot be counted again through either state counter', async t => {
+  const {home, log} = await fixture(t);
+  const when = local(12);
+  const ids = ['original', 'resumed'];
+  indexThreads(home, ids.map(id => [id, when, when + 100, 500, 'cli']));
+  for (const id of ids) {
+    await log('sessions/' + id + '.jsonl', [
+      meta(id, when), user(when, 'request ' + id), response(when + 1, 'shared', 35),
+      response(when + 2, id, 11),
+    ]);
+  }
+  const {stats} = await collect(home, year);
+  assert.equal(stats.tokens, 35 + 11 + 11);
+});
+
+test('skips copied turns with new item timestamps while recovering genuine indexed activity', async t => {
+  const {home, log} = await fixture(t);
+  const original = local(9, 23);
+  const resumed = local(10, 23);
+  indexThreads(home, [['copy', resumed, resumed + 600000, 900, 'cli']]);
+  const db = itemIndex(home);
+  db.exec('CREATE TABLE thread_turns(thread_id TEXT, turn_id TEXT, started_at INTEGER)');
+  const begin = db.prepare('INSERT INTO thread_turns VALUES(?,?,?)');
+  begin.run('copy', 'old', original / 1000);
+  begin.run('copy', 'new', resumed / 1000);
+  begin.run('worker', 'only-turn', resumed / 1000);
+  const put = db.prepare('INSERT INTO thread_items VALUES(?,?,?,?,?,?)');
+  put.run('copy', 'old', 'a', resumed + 2100, 'userMessage', JSON.stringify({text:'copied message'}));
+  put.run('copy', 'old', 'b', resumed + 2200, 'fileChange', JSON.stringify({
+    status:'completed', changes:[{path:'copy.py',kind:{type:'add'},diff:'copy'}],
+  }));
+  put.run('copy', 'new', 'c', resumed + 130000, 'userMessage', JSON.stringify({text:'continue'}));
+  put.run('worker', 'only-turn', 'd', resumed + 3000, 'fileChange', JSON.stringify({
+    status:'completed', changes:[{path:'new.rs',kind:{type:'add'},diff:'first\nsecond\n'}],
+  }));
+  db.close();
+  await log('history.jsonl', [
+    {session_id:'original', ts:original / 1000, text:'copied message'},
+    {session_id:'copy', ts:resumed / 1000, text:'continue'},
+    {session_id:'copy', ts:resumed / 1000 + 1, text:'continue'},
+  ]);
+  const {stats} = await collect(home, year);
+  assert.equal(stats.prompts, 3);
+  assert.equal(stats.added, 2);
+  assert.equal(stats.topLanguage, 'Rust');
+  assert.equal(stats.tokens, 0);
+});
+
+test('ignores replayed rollout messages, patches and usage until the first new turn', async t => {
+  const {home, log} = await fixture(t);
+  const when = local(11);
+  await log('sessions/fork.jsonl', [
+    meta('fork', when),
+    event(when, {type:'task_started', turn_id:'old', started_at_ms:when - 60000}),
+    user(when + 1, 'old request'), response(when + 2, 'old-response', 75),
+    event(when + 3, {type:'patch_apply_end', success:true, changes:{'old.py':{type:'add',content:'x'}}}),
+    event(when + 4, {type:'task_started', turn_id:'fresh', started_at_ms:when + 4}),
+    user(when + 5, 'fresh request'), response(when + 6, 'fresh-response', 19),
+  ]);
+  const {stats} = await collect(home, year);
+  assert.equal(stats.prompts, 1);
+  assert.equal(stats.added, 0);
+  assert.equal(stats.tokens, 19);
+});
+
+test('counts a delayed CLI submission at its send time without losing a repeated request', async t => {
+  const {home, log} = await fixture(t);
+  const midnight = local(9, 0);
+  const sent = midnight - 5000;
+  await log('sessions/late.jsonl', [
+    meta('chat', midnight - 90000),
+    event(sent, {type:'task_started', turn_id:'start', started_at:sent / 1000}),
+    user(midnight + 40000, 'review this'),
+  ]);
+  const entries = [sent, sent + 1000].map(time => ({session_id:'chat', ts:time / 1000, text:'review this'}));
+  await log('history.jsonl', entries);
+  await log('imported-from-mac/history.jsonl', entries);
+  const {stats} = await collect(home, year);
+  assert.equal(stats.prompts, 2);
+  assert.equal(stats.days, 1);
+  assert.equal(stats.hours[23], 2);
+  assert.equal(stats.hours[0], 0);
 });

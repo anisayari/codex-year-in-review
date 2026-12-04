@@ -50,10 +50,9 @@ export class Review {
     this.start = new Date(year, 0, 1).getTime();
     this.end = Math.min(now, new Date(year + 1, 0, 1).getTime());
     this.threads = new Map();
+    this.aliases = new Map();
     this.projects = null;
     this.workspaces = new Set();
-    this.hours = Array(24).fill(0);
-    this.days = new Set();
     this.words = new Map();
     this.responses = new Map();
     this.prompts = new Set();
@@ -68,6 +67,7 @@ export class Review {
   }
 
   thread(id) {
+    id = this.aliases.get(id) ?? id;
     if (!this.threads.has(id)) {
       this.threads.set(id, { id, created: 0, updated: 0, ledger: 0, direct: 0, cumulative: 0 });
     }
@@ -78,14 +78,16 @@ export class Review {
     if (!amount) return;
     thread.hasResponseRecords = true;
     if (this.responses.has(id)) {
-      if (this.responses.get(id) !== thread) thread.repeatedResponse = true;
+      // Neither lifetime counter can safely supplement a response shared by two threads.
+      const owner = this.responses.get(id);
+      if (owner !== thread) owner.repeatedResponse = thread.repeatedResponse = true;
       return;
     }
     this.responses.set(id, thread);
     thread.direct += amount;
   }
 
-  prompt(thread, time, text, { id, client, trigger, turn, source } = {}) {
+  prompt(thread, time, text, { id, client, trigger, turn, started, source } = {}) {
     if (!this.contains(time) || !isPersonal(thread, trigger, client)) return;
     const message = personalText(text);
     if (!message) return;
@@ -94,17 +96,25 @@ export class Review {
     const identity = client ? client + '/' + hash : id && thread.id + '/' + id + '/' + hash;
     const event = turn && thread.id + '/' + turn + '/' + hash;
     if ((identity && this.prompts.has(identity)) || (event && this.prompts.has(event))) return;
-    // A CLI history row has a coarse timestamp. Collapse matching copies across
-    // sources, but preserve repeated short prompts sent in separate turns.
     const times = this.messageTimes.get(key) ?? [];
-    if (times.some(old => old.time === time || (old.source !== source && Math.abs(time - old.time) < 5500))) return;
+    if (source === 'history') {
+      // A CLI send can precede its persisted item by minutes. Pair each send once,
+      // keeping its original timestamp even if the item arrived after midnight.
+      const stamp = 'cli/' + key + '/' + time;
+      if (this.prompts.has(stamp)) return;
+      this.prompts.add(stamp);
+      const match = times.find(old => old.source !== 'history' &&
+        time >= (old.started || old.time) - 5500 && time < old.time + 5500);
+      if (match) {
+        match.source = source;
+        match.time = time;
+        return;
+      }
+    } else if (times.some(old => old.time === time || (old.source !== source && Math.abs(time - old.time) < 5500))) return;
     if (identity) this.prompts.add(identity);
     if (event) this.prompts.add(event);
-    times.push({ time, source });
+    times.push({ time, started, source });
     this.messageTimes.set(key, times);
-    const date = new Date(time);
-    this.hours[date.getHours()]++;
-    this.days.add(calendarDay(date));
     if (thread.workspace) this.workspaces.add(thread.workspace);
     countWords(this.words, message);
   }
@@ -127,7 +137,17 @@ export class Review {
   }
 
   finish() {
-    const prompts = this.hours.reduce((sum, n) => sum + n, 0);
+    // Bin activity only after CLI history has supplied the original send times.
+    const hours = Array(24).fill(0);
+    const days = new Set();
+    for (const entries of this.messageTimes.values()) {
+      for (const {time} of entries) {
+        const date = new Date(time);
+        hours[date.getHours()]++;
+        days.add(calendarDay(date));
+      }
+    }
+    const prompts = hours.reduce((sum, n) => sum + n, 0);
     if (!prompts) {
       throw new Error('No personal prompts found for ' + this.year +
         '. Check the year, the local Codex profile and read access to session history.');
@@ -139,6 +159,9 @@ export class Review {
       const ledger = whole && (!t.inherited || t.ownCounter) && !t.repeatedResponse ? t.ledger : 0;
       const measured = t.hasResponseRecords ? t.direct + (t.beforeResponses || 0) : t.cumulative;
       tokens += Math.max(ledger, measured);
+      if (t.indexed && t.covered === undefined && t.created < this.end && t.updated >= this.start) {
+        this.warnings.add('Some indexed threads have no local rollout. Unverified inherited counters are excluded.');
+      }
     }
     let added = 0;
     let removed = 0;
@@ -147,7 +170,8 @@ export class Review {
     for (const [language, code] of this.codeByLanguage) {
       added += code.added;
       removed += code.removed;
-      if (code.added > most) {
+      // Independent streams can finish in any order. Resolve ties consistently.
+      if (code.added > most || (most && code.added === most && language < topLanguage)) {
         most = code.added;
         topLanguage = language;
       }
@@ -159,13 +183,13 @@ export class Review {
       projects: this.projects ?? (this.workspaces.size || null),
       projectLabel: this.projects === null ? 'workspaces used' : 'projects registered',
       prompts,
-      days: this.days.size,
-      streak: longestStreak(this.days),
+      days: days.size,
+      streak: longestStreak(days),
       added, removed, topLanguage,
       share: most ? most / added : 0,
-      signature: signature(this.words, this.hours, prompts),
-      hours: this.hours,
-      peak: this.hours.indexOf(Math.max(...this.hours)),
+      signature: signature(this.words, hours, prompts),
+      hours,
+      peak: hours.indexOf(Math.max(...hours)),
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'local time',
     };
   }
