@@ -32,6 +32,23 @@ function longestStreak(days) {
   return longest;
 }
 
+// CLI history has coarse timestamps. A send can precede its persisted item
+// by an entire turn, including across midnight on December 31.
+const CLOCK_SKEW_MS = 5500;
+
+function promptTimes({items, sends}) {
+  if (!sends) return items.map(item => item.time);
+  const pending = items.toSorted((a, b) => a.time - b.time);
+  const times = [...sends].sort((a, b) => a - b);
+  // Match each send to at most one saved item, regardless of import order.
+  for (const time of times) {
+    const match = pending.findIndex(item =>
+      time >= (item.started || item.time) - CLOCK_SKEW_MS && time < item.time + CLOCK_SKEW_MS);
+    if (match >= 0) pending.splice(match, 1);
+  }
+  return times.concat(pending.map(item => item.time));
+}
+
 function isPersonal(meta, trigger, client) {
   if (meta.source && typeof meta.source !== 'string') return false;
   if (/subagent|guardian|automation|^exec$/i.test(meta.source ?? '')) return false;
@@ -49,15 +66,13 @@ export class Review {
     this.year = year;
     this.start = new Date(year, 0, 1).getTime();
     this.end = Math.min(now, new Date(year + 1, 0, 1).getTime());
+    this.historyStart = this.start;
     this.threads = new Map();
+    this.aliases = new Map();
     this.projects = null;
-    this.workspaces = new Set();
-    this.hours = Array(24).fill(0);
-    this.days = new Set();
-    this.words = new Map();
     this.responses = new Map();
     this.prompts = new Set();
-    this.messageTimes = new Map();
+    this.messages = new Map();
     this.actions = new Set();
     this.codeByLanguage = new Map();
     this.warnings = new Set();
@@ -68,6 +83,7 @@ export class Review {
   }
 
   thread(id) {
+    id = this.aliases.get(id) ?? id;
     if (!this.threads.has(id)) {
       this.threads.set(id, { id, created: 0, updated: 0, ledger: 0, direct: 0, cumulative: 0 });
     }
@@ -78,15 +94,20 @@ export class Review {
     if (!amount) return;
     thread.hasResponseRecords = true;
     if (this.responses.has(id)) {
-      if (this.responses.get(id) !== thread) thread.repeatedResponse = true;
+      // Neither lifetime counter can safely supplement a response shared by two threads.
+      const owner = this.responses.get(id);
+      if (owner !== thread) owner.repeatedResponse = thread.repeatedResponse = true;
       return;
     }
     this.responses.set(id, thread);
     thread.direct += amount;
   }
 
-  prompt(thread, time, text, { id, client, trigger, turn, source } = {}) {
-    if (!this.contains(time) || !isPersonal(thread, trigger, client)) return;
+  prompt(thread, time, text, { id, client, trigger, turn, started, source } = {}) {
+    const cli = source === 'history';
+    const inYear = this.contains(time);
+    if (!inYear && !(cli && time >= this.historyStart && time < this.start)) return;
+    if (!isPersonal(thread, trigger, client)) return;
     const message = personalText(text);
     if (!message) return;
     const hash = digest(message.replace(/\s+/g, ' '));
@@ -94,19 +115,25 @@ export class Review {
     const identity = client ? client + '/' + hash : id && thread.id + '/' + id + '/' + hash;
     const event = turn && thread.id + '/' + turn + '/' + hash;
     if ((identity && this.prompts.has(identity)) || (event && this.prompts.has(event))) return;
-    // A CLI history row has a coarse timestamp. Collapse matching copies across
-    // sources, but preserve repeated short prompts sent in separate turns.
-    const times = this.messageTimes.get(key) ?? [];
-    if (times.some(old => old.time === time || (old.source !== source && Math.abs(time - old.time) < 5500))) return;
+    let group = this.messages.get(key);
+    if (!group) {
+      if (!inYear) return;
+      // Retain only public vocabulary counts, never the prompt text.
+      group = {thread, words: new Map(), items: []};
+      countWords(group.words, message);
+      this.messages.set(key, group);
+    }
+    if (cli) {
+      group.sends ??= new Set();
+      group.sends.add(time);
+      return;
+    }
+    if (group.items.some(old => old.time === time ||
+        (old.source !== source && Math.abs(time - old.time) < CLOCK_SKEW_MS))) return;
     if (identity) this.prompts.add(identity);
     if (event) this.prompts.add(event);
-    times.push({ time, source });
-    this.messageTimes.set(key, times);
-    const date = new Date(time);
-    this.hours[date.getHours()]++;
-    this.days.add(calendarDay(date));
-    if (thread.workspace) this.workspaces.add(thread.workspace);
-    countWords(this.words, message);
+    group.items.push({time, started, source});
+    this.historyStart = Math.min(this.historyStart, (started || time) - CLOCK_SKEW_MS);
   }
 
   patch(thread, time, id, changes) {
@@ -127,7 +154,25 @@ export class Review {
   }
 
   finish() {
-    const prompts = this.hours.reduce((sum, n) => sum + n, 0);
+    // Apply the same reconciled send dates to every prompt-derived metric.
+    const hours = Array(24).fill(0);
+    const days = new Set();
+    const workspaces = new Set();
+    const words = new Map();
+    for (const group of this.messages.values()) {
+      let count = 0;
+      for (const time of promptTimes(group)) {
+        if (!this.contains(time)) continue;
+        count++;
+        const date = new Date(time);
+        hours[date.getHours()]++;
+        days.add(calendarDay(date));
+      }
+      if (!count) continue;
+      if (group.thread.workspace) workspaces.add(group.thread.workspace);
+      for (const [word, n] of group.words) words.set(word, (words.get(word) ?? 0) + n * count);
+    }
+    const prompts = hours.reduce((sum, n) => sum + n, 0);
     if (!prompts) {
       throw new Error('No personal prompts found for ' + this.year +
         '. Check the year, the local Codex profile and read access to session history.');
@@ -139,6 +184,9 @@ export class Review {
       const ledger = whole && (!t.inherited || t.ownCounter) && !t.repeatedResponse ? t.ledger : 0;
       const measured = t.hasResponseRecords ? t.direct + (t.beforeResponses || 0) : t.cumulative;
       tokens += Math.max(ledger, measured);
+      if (t.indexed && t.covered === undefined && t.created < this.end && t.updated >= this.start) {
+        this.warnings.add('Some indexed threads have no local rollout. Unverified inherited counters are excluded.');
+      }
     }
     let added = 0;
     let removed = 0;
@@ -147,7 +195,8 @@ export class Review {
     for (const [language, code] of this.codeByLanguage) {
       added += code.added;
       removed += code.removed;
-      if (code.added > most) {
+      // Independent streams can finish in any order. Resolve ties consistently.
+      if (code.added > most || (most && code.added === most && language < topLanguage)) {
         most = code.added;
         topLanguage = language;
       }
@@ -156,16 +205,16 @@ export class Review {
       year: this.year,
       through: new Date(this.end - 1),
       tokens,
-      projects: this.projects ?? (this.workspaces.size || null),
+      projects: this.projects ?? (workspaces.size || null),
       projectLabel: this.projects === null ? 'workspaces used' : 'projects registered',
       prompts,
-      days: this.days.size,
-      streak: longestStreak(this.days),
+      days: days.size,
+      streak: longestStreak(days),
       added, removed, topLanguage,
       share: most ? most / added : 0,
-      signature: signature(this.words, this.hours, prompts),
-      hours: this.hours,
-      peak: this.hours.indexOf(Math.max(...this.hours)),
+      signature: signature(words, hours, prompts),
+      hours,
+      peak: hours.indexOf(Math.max(...hours)),
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'local time',
     };
   }

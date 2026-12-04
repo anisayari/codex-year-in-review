@@ -49,7 +49,7 @@ cd codex-year-in-review
 node .agents/skills/codex-year-in-review/scripts/review.mjs
 ```
 
-The PNG goes into the current directory as `codex-year-in-review-YYYY.png`. Large archives can take several minutes.
+The PNG goes into the current directory as `codex-year-in-review-YYYY.png`. If the file exists, choose another name with `--output`. The generator checks the destination before scanning and verifies the dimensions and final PNG marker before saving. Large archives can take several minutes.
 
 | Option | Purpose |
 | --- | --- |
@@ -60,16 +60,27 @@ The PNG goes into the current directory as `codex-year-in-review-YYYY.png`. Larg
 
 ## How the numbers work
 
-The generator reads active and archived session files, CLI history and available local SQLite indexes. It renders a local page in a temporary browser profile. Raw conversations stay on your machine. The poster contains aggregate counts, a time zone and words selected from a fixed public vocabulary. Project names, paths, account details and prompt excerpts are excluded.
+The generator reads active and archived sessions (JSONL, gzip and Zstandard), CLI history and local SQLite indexes. It processes each conversation's files in order and uses read-only indexes to recover missing items. It renders a local page in a temporary browser profile. Raw conversations stay on your machine. The poster contains aggregate counts, a time zone and words selected from a fixed public vocabulary. Project names, paths, account details and prompt excerpts are excluded.
 
 | Metric | What counts |
 | --- | --- |
-| Tokens | Unique responses, legacy counter increments and eligible whole-thread counters. Includes logged agent runs. Cached input and reasoning each count once. Forks use their own observed usage to avoid counting the parent's history twice. |
+| Tokens | Unique responses, changes in older cumulative counters and eligible whole-thread totals. The generator reconciles repeated snapshots when a file rotates and excludes unverified inherited usage. Logged agent runs count. Cached input and reasoning each count once. |
 | Projects | Projects registered during the year. Profiles without a registry show distinct workspaces used. |
-| Activity | Personal messages grouped by local calendar day and hour. The scanner filters known agent, automated and duplicate messages. Streaks use consecutive calendar days. |
-| Code | Added and removed lines from successful recorded patches in recognized languages. Generated files and dependencies are filtered. Repeated edits count. Manual edits and shell writes without recorded diffs can be absent. |
+| Activity | Personal messages grouped by local calendar day and hour. A matched CLI send uses its original time, even when saved after midnight or on January 1. Known automated turns stay excluded during recovery. Streaks use consecutive calendar days. |
+| Code | Added and removed lines from successful recorded patches in recognized languages. The scanner filters generated files, dependencies and replayed patches. Separate edits count. Manual edits and shell writes without recorded diffs can be absent. |
 | Typo | A recurring typo paired with its correct spelling. A limited vocabulary keeps the text shareable. Common words or day and night counts fill this section when a pair is unavailable. |
 
-Missing local records limit the totals. If token counters are missing, the headline uses prompt volume. An empty profile produces an explanation.
+If the generator warns about missing or incomplete sessions, the poster uses the records it could verify. Local counts can differ from billing totals. If token counters are missing, the headline uses prompt volume. An empty profile produces an explanation.
+
+## Test the generator
+
+Run the history tests with Node.js 24. The export tests also require a local Chrome, Chromium or Edge browser.
+
+```sh
+node --test test/recap.test.mjs
+node --test test/export.test.mjs
+```
+
+The tests use temporary synthetic profiles. GitHub Actions checks UTC, Paris, New York and Kathmandu on pull requests and pushes to `main`, and renders a sample PNG in Chrome.
 
 This is an independent community project. The bundled fonts use the SIL Open Font License. [DM Sans](.agents/skills/codex-year-in-review/assets/OFL-DM-Sans.txt) · [Space Mono](.agents/skills/codex-year-in-review/assets/OFL-Space-Mono.txt)

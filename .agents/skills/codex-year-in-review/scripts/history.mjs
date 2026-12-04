@@ -8,7 +8,7 @@ import { isComplete, messageText, readMissingItems, readState, workspace } from 
 import { digest, Review, timestamp, usage } from './metrics.mjs';
 import { patchChanges, structuredChanges } from './changes.mjs';
 
-const UUID = /[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/i;
+const UUID = /[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/gi;
 const MAX_RECORD = 16 * 1024 * 1024;
 const incomplete = 'Some records were unreadable or incomplete. The poster uses the readable records.';
 
@@ -30,20 +30,18 @@ async function filesIn(dir, review) {
 }
 
 // Work in bounded chunks. Large embedded screenshots and tool output never need JSON decoding.
-async function readLines(path, review, visit, pending) {
-  const streams = [createReadStream(path, { highWaterMark: 256 * 1024 })];
-  if (path.endsWith('.zst')) streams.push(createZstdDecompress({ chunkSize: 256 * 1024 }));
+async function readLines(path, review, visit, relevant) {
+  const chunkSize = 512 * 1024;
+  const streams = [createReadStream(path, { highWaterMark: chunkSize })];
+  if (path.endsWith('.zst')) streams.push(createZstdDecompress({ chunkSize }));
   if (path.endsWith('.gz')) streams.push(createGunzip());
   let fragments = [];
   let length = 0;
+  let skip = false;
   let complete = true;
   function line(bytes) {
     if (!bytes.length) return;
-    if (pending) {
-      const prefix = bytes.toString('utf8', 0, Math.min(650, bytes.length));
-      if (!pending.size && /"type"\s*:\s*"(?:custom_tool|function)_call_output"/.test(prefix)) return;
-      if (!/session_meta|token_usage_record|token_count|task_started|user_message|UserMessage|FileChange|patch_apply_end|apply_patch|custom_tool_call_output|function_call_output|"role"\s*:\s*"user"/.test(prefix)) return;
-    }
+    if (relevant && !relevant(bytes.toString('latin1', 0, 650))) return;
     let event;
     try {
       event = JSON.parse(bytes.toString('utf8'));
@@ -59,17 +57,25 @@ async function readLines(path, review, visit, pending) {
     while (start < chunk.length) {
       const end = chunk.indexOf(10, start);
       const part = chunk.subarray(start, end < 0 ? chunk.length : end);
+      // Discard long, unrelated records before holding or copying their remaining chunks.
+      if (relevant && !length && end < 0 && part.length >= 650) skip = !relevant(part.toString('latin1', 0, 650));
       length += part.length;
-      if (length <= MAX_RECORD) {
+      if (!skip && length <= MAX_RECORD) {
         if (end < 0 || fragments.length) fragments.push(part);
         if (end >= 0) line(fragments.length ? Buffer.concat(fragments, length) : part);
-      } else if (!pending || /UserMessage|FileChange|patch_apply_end|user_message/.test(fragments[0]?.toString('utf8', 0, 400))) {
-        review.warnings.add(incomplete);
-        complete = false;
+      } else if (!skip) {
+        const head = Buffer.concat(fragments, 650).toString('latin1');
+        if (!relevant || relevant(head)) {
+          review.warnings.add(incomplete);
+          complete = false;
+        }
+        fragments = [];
+        skip = true;
       }
       if (end < 0) break;
       fragments = [];
       length = 0;
+      skip = false;
       start = end + 1;
     }
   }
@@ -80,7 +86,7 @@ async function readLines(path, review, visit, pending) {
   });
   try {
     await pipeline(...streams, sink);
-    if (length && length <= MAX_RECORD) line(Buffer.concat(fragments, length));
+    if (length && !skip) line(Buffer.concat(fragments, length));
   } catch (error) {
     if (!error.code || error.code.startsWith('ERR_INVALID')) throw error;
     review.warnings.add(incomplete);
@@ -107,13 +113,16 @@ function patchSucceeded(output) {
   return /Success\. Updated the following files|^Exit code: 0\b|"exit_code"\s*:\s*0\b/m.test(output);
 }
 
-async function scanSession(file, review) {
-  const fileId = basename(file).match(UUID)?.[0] ?? digest(file);
-  let thread = review.thread(fileId);
+async function scanSession({file, fileId, segment}, review) {
+  let thread = review.thread(fileId ?? digest(file));
   let turn;
+  let started;
+  let copiedTurn = false;
   let trigger;
   let previous;
   let legacyTotal = 0;
+  let continuation = false;
+  let priorStarts;
   let hasMessages = false;
   let copiedBefore = thread.created - 1000;
   const rawMessages = [];
@@ -121,6 +130,17 @@ async function scanSession(file, review) {
   const fallback = new Map();
   const structured = new Set();
   const structuredTurns = new Set();
+  const patchOccurrences = new Map();
+
+  // Replayed legacy patches can have new timestamps and no call ID. Use the
+  // actual diff and its occurrence within the turn, preserving repeated edits.
+  function legacyPatchId(turnId, changes) {
+    if (!turnId || !changes) return;
+    const key = turnId + '/' + digest(JSON.stringify(changes));
+    const n = (patchOccurrences.get(key) ?? 0) + 1;
+    patchOccurrences.set(key, n);
+    return 'turn/' + key + '/' + n;
+  }
 
   function counter(info, time) {
     if (!info) return;
@@ -130,10 +150,13 @@ async function scanSession(file, review) {
     if (total) {
       if (previous === undefined) {
         // A fork can start with the parent's entire context in its first counter.
-        const priorUsage = thread.inherited || (thread.created && thread.created < review.start);
+        const priorUsage = continuation || thread.inherited || (thread.created && thread.created < review.start);
         delta = priorUsage ? last : total;
       } else {
-        delta = total >= previous ? total - previous : last || total;
+        // A reset can start above the prior value if the first request is large.
+        // An identical cumulative snapshot still contributes zero.
+        const reset = total < previous || (total > previous && total === last);
+        delta = reset ? last || total : total - previous;
       }
       previous = total;
     }
@@ -144,25 +167,55 @@ async function scanSession(file, review) {
     const data = event.payload;
     if (!data || typeof data !== 'object') return;
     if (event.type === 'session_meta') {
-      const id = data.id ?? data.session_id ?? fileId;
-      if (id !== fileId && UUID.test(basename(file))) return;
+      const id = data.id ?? data.session_id ?? thread.id;
+      if (fileId && id !== fileId && id !== segment) return;
       thread = review.thread(id);
       thread.workspace ??= workspace(data.cwd);
       thread.source ??= data.source;
       thread.thread_source ??= data.thread_source;
       thread.originator ??= data.originator;
-      thread.created ||= timestamp(data.timestamp ?? event.timestamp);
+      // When a long chat rotates, the state timestamp can describe its latest segment.
+      // Filter copied events against this file's birth, preserving earlier segments.
+      const birth = timestamp(data.timestamp ?? event.timestamp) || thread.created;
+      thread.created = thread.created ? Math.min(thread.created, birth) : birth;
+      continuation = Boolean(data.history_base);
+      if (continuation) {
+        if (thread.turns) priorStarts = new Set([...thread.turns.values()].map(item => item.started));
+        // The raw counter and the in-year subtotal can differ after a reset
+        // or a year boundary. Archive copies need the same starting pair.
+        const key = segment ?? birth;
+        thread.segmentBases ??= new Map();
+        if (!thread.segmentBases.has(key)) {
+          thread.segmentBases.set(key, {previous:thread.lastCounter, legacyTotal:thread.cumulative});
+        }
+        ({previous, legacyTotal} = thread.segmentBases.get(key));
+      }
+      copiedTurn = false;
       thread.inherited ||= Boolean(data.forked_from_id || data.parent_thread_id || data.source?.subagent);
-      copiedBefore = thread.inherited ? thread.created : thread.created - 1000;
+      copiedBefore = thread.inherited ? birth : birth - 1000;
       return;
     }
     const time = timestamp(event.timestamp ?? data.timestamp);
-    if (!Number.isFinite(time) || (data.thread_id && data.thread_id !== thread.id)) return;
+    if (!Number.isFinite(time) || (data.thread_id && data.thread_id !== thread.id && data.thread_id !== segment)) return;
     if (event.type === 'event_msg' && data.type === 'task_started') {
       turn = data.turn_id;
+      const known = thread.turns?.get(turn);
+      started = timestamp(data.started_at_ms ?? data.started_at) || known?.started;
+      const inherited = Boolean(started && started + 1000 < thread.created);
+      // Reissued turns can have new IDs but retain the original start time.
+      // A stable turn ID can also be continuing genuine work across files.
+      const reissued = turn && !known && started && started < copiedBefore && priorStarts?.has(started);
+      copiedTurn = Boolean(inherited || known?.copied || reissued);
+      thread.inherited ||= inherited;
       trigger = data.turn_attribution?.turn_trigger;
+      if (trigger === undefined) trigger = known?.trigger;
+      if (turn) {
+        thread.turns ??= new Map();
+        thread.turns.set(turn, {started, trigger, copied:copiedTurn});
+      }
       return;
     }
+    if (copiedTurn) return;
     if (event.type === 'event_msg' && data.type === 'token_count') {
       counter(data.info, time);
       return;
@@ -176,7 +229,7 @@ async function scanSession(file, review) {
         // Some archives change from cumulative events to per-response records midway.
         // A cumulative event may have arrived just before the same named response.
         const duplicate = cumulative && previous === cumulative ? amount : 0;
-        thread.beforeResponses = Math.max(0, legacyTotal - duplicate);
+        thread.beforeResponses = Math.max(0, Math.max(thread.cumulative, legacyTotal) - duplicate);
         thread.ownCounter = cumulative === amount;
       }
       review.response(thread, id, amount);
@@ -191,7 +244,7 @@ async function scanSession(file, review) {
         rawMessages.length = 0;
         const text = item ? messageText(item) : data.message;
         review.prompt(thread, time, text, {
-          id: item?.id, client: item?.client_id, trigger, turn: currentTurn, source: item ? 'userItem' : 'event',
+          id: item?.id, client: item?.client_id, trigger, turn: currentTurn, started, source: item ? 'userItem' : 'event',
         });
       }
       if (item?.type === 'FileChange' || data.type === 'patch_apply_end') {
@@ -199,7 +252,8 @@ async function scanSession(file, review) {
         if (id) structured.add(id);
         if (currentTurn) structuredTurns.add(currentTurn);
         if (item ? isComplete(item.status) : data.success === true) {
-          review.patch(thread, time, id, structuredChanges(item?.changes ?? data.changes));
+          const changes = item?.changes ?? data.changes;
+          review.patch(thread, time, id ?? legacyPatchId(currentTurn, changes), structuredChanges(changes));
         }
       }
       return;
@@ -207,7 +261,7 @@ async function scanSession(file, review) {
 
     if (event.type !== 'response_item') return;
     if (data.type === 'message' && data.role === 'user' && !hasMessages) {
-      rawMessages.push({time, text: messageText(data), trigger, turn: currentTurn});
+      rawMessages.push({time, text: messageText(data), trigger, turn: currentTurn, started});
     }
     if (data.call_id && typeof data.name === 'string' && data.name.split('.').at(-1) === 'apply_patch') {
       const changes = patchChanges(patchInput(data));
@@ -219,9 +273,20 @@ async function scanSession(file, review) {
     }
   }
 
-  const complete = await readLines(file, review, record, pending);
-  thread.covered ||= complete;
-  thread.cumulative = Math.max(thread.cumulative, legacyTotal);
+  function relevant(prefix) {
+    if (/session_meta|token_usage_record|task_started|user_message|UserMessage|FileChange|patch_apply_end/.test(prefix)) return true;
+    if (!thread.hasResponseRecords && prefix.includes('token_count')) return true;
+    if (!hasMessages && /"role"\s*:\s*"user"/.test(prefix)) return true;
+    if (pending.size && /"(?:custom_tool|function)_call_output"/.test(prefix)) return true;
+    return /"name"\s*:\s*"(?:[^"]*\.)?apply_patch"/.test(prefix);
+  }
+  const complete = await readLines(file, review, record, relevant);
+  // A readable continuation alone does not cover the missing original file.
+  thread.covered = (thread.covered ?? !continuation) && complete;
+  if (legacyTotal >= thread.cumulative) {
+    thread.cumulative = legacyTotal;
+    if (previous !== undefined) thread.lastCounter = previous;
+  }
   if (!hasMessages) {
     for (const entry of rawMessages) review.prompt(thread, entry.time, entry.text, { ...entry, source: 'message' });
   }
@@ -237,13 +302,31 @@ export async function collect(home, year, onProgress = () => {}, now = Date.now(
   } catch {
     throw new Error('Cannot read the local Codex profile. Run on the computer with your history or pass --codex-home DIR.');
   }
-  readState(home, review);
   const files = [...await filesIn(join(home, 'sessions'), review), ...await filesIn(join(home, 'archived_sessions'), review)];
-  for (const [i, file] of files.entries()) {
-    if (files.length >= 100 && i % 100 === 0) onProgress(i, files.length);
-    await scanSession(file, review);
+  // Rotated filenames contain a stable thread UUID followed by a segment UUID.
+  // Keep each thread in order, even when earlier segments have been archived.
+  const groups = new Map();
+  for (const file of files.sort((a, b) => basename(a).localeCompare(basename(b), 'en'))) {
+    const [fileId, segment] = basename(file).match(UUID) ?? [];
+    if (segment) review.aliases.set(segment, fileId);
+    if (!groups.has(fileId)) groups.set(fileId, []);
+    groups.get(fileId).push({file, fileId, segment});
   }
-  readMissingItems(home, review);
+  readState(home, review);
+  // Share the iterator across a bounded number of independent readers.
+  const queue = groups.values();
+  let finished = 0;
+  async function scan() {
+    for (const group of queue) {
+      for (const entry of group) {
+        await scanSession(entry, review);
+        finished++;
+        if (files.length >= 100 && (finished % 100 === 0 || finished === files.length)) onProgress(finished, files.length);
+      }
+    }
+  }
+  await Promise.all(Array.from({length: Math.min(4, groups.size)}, scan));
+  readMissingItems(home, review, onProgress);
   for (const subpath of ['history.jsonl', 'imported-from-mac/history.jsonl']) {
     const path = join(home, subpath);
     const stat = await lstat(path).catch(() => undefined);
