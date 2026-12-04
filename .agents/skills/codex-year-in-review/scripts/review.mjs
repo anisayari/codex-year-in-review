@@ -34,7 +34,8 @@ The PNG contains aggregate statistics and a pair of safe vocabulary words or tim
   }, now.getTime());
   for (const warning of warnings) console.warn(warning);
   await render(stats, output, browser);
-  console.log(`Verified ${stats.prompts} prompts across 24 hourly bars.${stats.tokens ? '' : ' Token totals unavailable.'}`);
+  const label = stats.prompts === 1 ? 'prompt' : 'prompts';
+  console.log(`Verified ${stats.prompts} ${label} across 24 hourly bars.${stats.tokens ? '' : ' Token totals unavailable.'}`);
   console.log(output);
 }
 

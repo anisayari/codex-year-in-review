@@ -38,6 +38,15 @@ export function checkOutput(output) {
   if (existsSync(output)) throw new Error('The PNG already exists. Choose a new --output path.');
 }
 
+export function validatePng(png) {
+  // A truncated capture can have the expected dimensions but no final IEND chunk.
+  if (png.length < 40000 || !png.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) ||
+      png.readUInt32BE(16) !== 1122 || png.readUInt32BE(20) !== 2048 ||
+      !png.subarray(-12).equals(Buffer.from('0000000049454e44ae426082', 'hex'))) {
+    throw new Error('The browser produced an incomplete poster. Try a different --browser path.');
+  }
+}
+
 export async function render(stats, output, browser) {
   checkOutput(output);
   const html = await poster(stats);
@@ -59,12 +68,7 @@ export async function render(stats, output, browser) {
       throw new Error('Headless PNG export failed (' + (error.code ?? 'browser error') + '). Try --browser with another Chromium executable.');
     }
     const png = await readFile(screenshot);
-    // A truncated capture can have the expected dimensions but no final IEND chunk.
-    if (png.length < 40000 || !png.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) ||
-        png.readUInt32BE(16) !== 1122 || png.readUInt32BE(20) !== 2048 ||
-        !png.subarray(-12).equals(Buffer.from('0000000049454e44ae426082', 'hex'))) {
-      throw new Error('The browser produced an incomplete poster. Try a different --browser path.');
-    }
+    validatePng(png);
     await mkdir(dirname(output), { recursive: true });
     await writeFile(output, png, { flag: 'wx', mode: 0o600 });
   } finally {

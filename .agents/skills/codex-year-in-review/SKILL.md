@@ -15,7 +15,7 @@ Create the poster on the computer that holds the user's Codex history. Use the s
    node scripts/review.mjs --output "/absolute/path/to/codex-year-in-review.png"
    ```
 
-   Add `--year YYYY` for a specific year. The script reads `CODEX_HOME` or `~/.codex`. Use `--codex-home DIR` for a profile the user identifies. Large archives can take several minutes. Let the scan finish.
-4. Check the resulting PNG, including the 24 bars and the final row of hour labels. Display the image inline and include its file link. Mention any coverage warning from the generator in the user's language.
+   Add `--year YYYY` for a specific year. The script reads `CODEX_HOME` or `~/.codex`. Use `--codex-home DIR` for a profile the user identifies. A large profile can take several minutes. Let both the session scan and any local index recovery finish.
+4. Check the resulting 1122 × 2048 PNG, including the 24 bars and the final row of hour labels. Display the image inline and include its file link. If the generator warns about missing or incomplete records, explain in the user's language that the poster uses the local activity it could verify. Avoid presenting token counts as a billing statement.
 
 The output is one anonymous English poster. Keep all raw history on the user's machine. Use the bundled assets directly. The script handles missing counters and fallback sections. If no personal history is accessible, explain what was missing and ask for the correct local profile. Keep the example image for illustration only.
