@@ -7,6 +7,7 @@ import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from
 import { pathToFileURL } from 'node:url';
 import { crc32 } from 'node:zlib';
 import { poster } from './format.mjs';
+import { capturePoster } from './pipe.mjs';
 
 function isExecutable(file) {
   try {
@@ -78,15 +79,26 @@ export function validatePng(png) {
   fail();
 }
 
-export async function capturePng(browser, args, screenshot, timeout = 60000) {
+export async function capturePng(browser, args, source, timeout = 60000) {
+  const viaPipe = typeof source?.html === 'string';
   const hint = 'Try --browser with another Chromium executable.';
   // Chromium can handle SIGTERM by exiting with code 0 without writing a file.
   // Wait for it to leave the temporary profile before inspecting or removing it.
-  const child = spawn(browser, args, { windowsHide: true, stdio: 'ignore' });
-  let forceStop;
-  const deadline = setTimeout(() => {
+  const stdio = viaPipe ? ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] : 'ignore';
+  const child = spawn(browser, args, { windowsHide: true, stdio });
+  let forceStop, timedOut = false;
+  function stop() {
+    if (forceStop) return;
     if (child.kill('SIGTERM')) forceStop = setTimeout(() => child.kill('SIGKILL'), 2000);
+  }
+  const deadline = setTimeout(() => {
+    timedOut = true;
+    stop();
   }, timeout);
+  const capture = viaPipe && capturePoster(child, source.html).catch(() => {
+    // Protocol errors may contain private page contents. Only surface a local hint.
+    stop();
+  });
   let code, signal;
   try {
     [code, signal] = await once(child, 'close');
@@ -96,10 +108,12 @@ export async function capturePng(browser, args, screenshot, timeout = 60000) {
     clearTimeout(deadline);
     clearTimeout(forceStop);
   }
-  if (child.killed) throw new Error(`Headless PNG export timed out after ${timeout / 1000} seconds. ${hint}`);
-  if (code !== 0) throw new Error(`Headless PNG export failed (${signal ?? code}). ${hint}`);
+  if (timedOut) throw new Error(`Headless PNG export timed out after ${timeout / 1000} seconds. ${hint}`);
+  const buffer = await capture;
+  if (code !== 0 && !child.killed) throw new Error(`Headless PNG export failed (${signal ?? code}). ${hint}`);
+  if (viaPipe && !buffer) throw new Error(`The browser could not capture the poster over its local pipe. ${hint}`);
 
-  const png = await readFile(screenshot).catch(error => {
+  const png = viaPipe ? buffer : await readFile(source).catch(error => {
     if (error.code === 'ENOENT') throw new Error(`The browser exited without writing a PNG. ${hint}`);
     throw new Error(`Could not read the browser's PNG (${error.code ?? 'read error'}).`);
   });
@@ -115,14 +129,22 @@ export async function render(stats, output, browser) {
   const document = join(dir, 'poster.html');
   const screenshot = join(dir, 'poster.png');
   try {
-    await writeFile(document, html, { mode: 0o600 });
     const args = [
       '--headless=new', '--disable-background-networking', '--disable-extensions', '--no-first-run',
       '--disable-sync', '--disable-component-update', '--no-default-browser-check', '--hide-scrollbars',
-      '--force-device-scale-factor=1', '--window-size=1122,2048', '--virtual-time-budget=1500',
-      '--user-data-dir=' + join(dir, 'profile'), '--screenshot=' + screenshot, pathToFileURL(document).href,
+      '--force-device-scale-factor=1', '--window-size=1122,2048', '--host-resolver-rules=MAP * ~NOTFOUND',
+      '--user-data-dir=' + join(dir, 'profile'),
     ];
-    const png = await capturePng(browser, args, screenshot);
+    // Some Linux builds hang in --screenshot even on a blank document.
+    // Send the self-contained page directly over a private pipe, with no debugging port.
+    const viaPipe = process.platform === 'linux';
+    if (viaPipe) {
+      args.push('--remote-debugging-pipe', '--no-startup-window');
+    } else {
+      await writeFile(document, html, { mode: 0o600 });
+      args.push('--virtual-time-budget=1500', '--screenshot=' + screenshot, pathToFileURL(document).href);
+    }
+    const png = await capturePng(browser, args, viaPipe ? {html} : screenshot);
     await mkdir(dirname(output), { recursive: true });
     await writeFile(output, png, { flag: 'wx', mode: 0o600 });
   } finally {

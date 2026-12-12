@@ -100,3 +100,22 @@ test('rejects directories and missing browser paths before accessing a profile',
   assert.throws(() => findBrowser(join(dir, 'missing')), /executable file/);
   assert.equal(findBrowser(process.execPath), process.execPath);
 });
+
+test('the Linux capture pipe rejects a truncated reply without echoing private data', async t => {
+  const dir = await temporaryDirectory(t);
+  const source = {html: '<p>fictional sample</p>'};
+  const failed = capturePng(join(dir, 'missing-browser'), [], source);
+  await assert.rejects(failed, /Could not start the browser.*--browser/);
+  const browser = `require('node:fs').writeSync(4, '{"id":1,"private":"fictional sample"\\0');
+    setTimeout(() => process.exit(0), 10000)`;
+  await assert.rejects(capturePng(process.execPath, ['-e', browser], source, 5000), error => {
+    assert.match(error.message, /local pipe.*--browser/);
+    assert.doesNotMatch(error.message, /fictional sample/);
+    return true;
+  });
+});
+
+test('the pipe deadline also stops an unresponsive browser', async () => {
+  const browser = "process.on('SIGTERM', () => {}); setTimeout(() => process.exit(0), 10000)";
+  await assert.rejects(capturePng(process.execPath, ['-e', browser], {html:'sample'}, 500), /timed out.*--browser/);
+});

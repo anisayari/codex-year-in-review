@@ -51,6 +51,8 @@ node .agents/skills/codex-year-in-review/scripts/review.mjs
 
 The PNG goes into the current directory as `codex-year-in-review-YYYY.png`. If the file exists, choose another name with `--output`. The generator checks the destination before scanning and verifies the dimensions, chunk checksums and final PNG marker before saving.
 
+On Linux, the generator sends the self-contained poster to Chromium over a private pipe and waits for the fonts and images to load. This works on browsers where the standalone `--screenshot` command hangs. The browser must support `--remote-debugging-pipe`. No debugging port is opened.
+
 Scanning large archives can take several minutes. The 60-second timeout starts when the browser launches. If the browser times out or exits without writing a PNG, try `--browser` with another local Chromium executable that supports headless screenshots. A failed capture leaves the output path available for a retry.
 
 | Option | Purpose |
