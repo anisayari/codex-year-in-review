@@ -49,7 +49,9 @@ cd codex-year-in-review
 node .agents/skills/codex-year-in-review/scripts/review.mjs
 ```
 
-The PNG goes into the current directory as `codex-year-in-review-YYYY.png`. If the file exists, choose another name with `--output`. The generator checks the destination before scanning and verifies the dimensions and final PNG marker before saving. Large archives can take several minutes.
+The PNG goes into the current directory as `codex-year-in-review-YYYY.png`. If the file exists, choose another name with `--output`. The generator checks the destination before scanning and verifies the dimensions, chunk checksums and final PNG marker before saving.
+
+Scanning large archives can take several minutes. The 60-second timeout starts when the browser launches. If the browser times out or exits without writing a PNG, try `--browser` with another local Chromium executable that supports headless screenshots. A failed capture leaves the output path available for a retry.
 
 | Option | Purpose |
 | --- | --- |

@@ -1,10 +1,10 @@
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { accessSync, constants, lstatSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
 import { crc32 } from 'node:zlib';
 import { poster } from './format.mjs';
 
@@ -78,6 +78,35 @@ export function validatePng(png) {
   fail();
 }
 
+export async function capturePng(browser, args, screenshot, timeout = 60000) {
+  const hint = 'Try --browser with another Chromium executable.';
+  // Chromium can handle SIGTERM by exiting with code 0 without writing a file.
+  // Wait for it to leave the temporary profile before inspecting or removing it.
+  const child = spawn(browser, args, { windowsHide: true, stdio: 'ignore' });
+  let forceStop;
+  const deadline = setTimeout(() => {
+    if (child.kill('SIGTERM')) forceStop = setTimeout(() => child.kill('SIGKILL'), 2000);
+  }, timeout);
+  let code, signal;
+  try {
+    [code, signal] = await once(child, 'close');
+  } catch (error) {
+    throw new Error(`Could not start the browser (${error.code ?? 'browser error'}). ${hint}`);
+  } finally {
+    clearTimeout(deadline);
+    clearTimeout(forceStop);
+  }
+  if (child.killed) throw new Error(`Headless PNG export timed out after ${timeout / 1000} seconds. ${hint}`);
+  if (code !== 0) throw new Error(`Headless PNG export failed (${signal ?? code}). ${hint}`);
+
+  const png = await readFile(screenshot).catch(error => {
+    if (error.code === 'ENOENT') throw new Error(`The browser exited without writing a PNG. ${hint}`);
+    throw new Error(`Could not read the browser's PNG (${error.code ?? 'read error'}).`);
+  });
+  validatePng(png);
+  return png;
+}
+
 export async function render(stats, output, browser) {
   checkOutput(output);
   const html = await poster(stats);
@@ -93,13 +122,7 @@ export async function render(stats, output, browser) {
       '--force-device-scale-factor=1', '--window-size=1122,2048', '--virtual-time-budget=1500',
       '--user-data-dir=' + join(dir, 'profile'), '--screenshot=' + screenshot, pathToFileURL(document).href,
     ];
-    try {
-      await promisify(execFile)(browser, args, { windowsHide: true, timeout: 60000 });
-    } catch (error) {
-      throw new Error('Headless PNG export failed (' + (error.code ?? 'browser error') + '). Try --browser with another Chromium executable.');
-    }
-    const png = await readFile(screenshot);
-    validatePng(png);
+    const png = await capturePng(browser, args, screenshot);
     await mkdir(dirname(output), { recursive: true });
     await writeFile(output, png, { flag: 'wx', mode: 0o600 });
   } finally {

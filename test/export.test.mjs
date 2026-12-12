@@ -7,7 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { gzipSync } from 'node:zlib';
-import { findBrowser, validatePng } from '../.agents/skills/codex-year-in-review/scripts/render.mjs';
+import { capturePng, findBrowser, validatePng } from '../.agents/skills/codex-year-in-review/scripts/render.mjs';
 
 const cli = fileURLToPath(new URL('../.agents/skills/codex-year-in-review/scripts/review.mjs', import.meta.url));
 const run = (home, output, ...options) => promisify(execFile)(process.execPath, [
@@ -41,6 +41,22 @@ test('rejects incomplete or incorrectly sized browser captures', async () => {
   assert.throws(() => validatePng(Buffer.concat([png, png])), /incomplete poster/);
   png[0] = 0;
   assert.throws(() => validatePng(png), /incomplete poster/);
+});
+
+test('browser errors distinguish a missing capture, a failed launch and a nonzero exit', async t => {
+  const dir = await temporaryDirectory(t);
+  const png = join(dir, 'missing.png');
+  await assert.rejects(capturePng(process.execPath, ['-e', 'process.exit(0)'], png), /without writing a PNG.*--browser/);
+  await assert.rejects(capturePng(join(dir, 'missing-browser'), [], png), /Could not start the browser.*--browser/);
+  await assert.rejects(capturePng(process.execPath, ['-e', 'process.exit(7)'], png), /export failed \(7\).*--browser/);
+});
+
+test('the browser deadline takes precedence over a clean SIGTERM exit or an existing capture', async t => {
+  const dir = await temporaryDirectory(t);
+  const png = join(dir, 'poster.png');
+  await writeFile(png, await readFile(new URL('../preview.png', import.meta.url)));
+  const browser = "process.on('SIGTERM', () => process.exit(0)); setTimeout(() => process.exit(0), 10000)";
+  await assert.rejects(capturePng(process.execPath, ['-e', browser], png, 500), /timed out.*--browser/);
 });
 
 test('the CLI rejects existing or invalid destinations before opening history', async t => {
