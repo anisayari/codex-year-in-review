@@ -7,11 +7,11 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { gzipSync } from 'node:zlib';
-import { validatePng } from '../.agents/skills/codex-year-in-review/scripts/render.mjs';
+import { findBrowser, validatePng } from '../.agents/skills/codex-year-in-review/scripts/render.mjs';
 
 const cli = fileURLToPath(new URL('../.agents/skills/codex-year-in-review/scripts/review.mjs', import.meta.url));
-const run = (home, output) => promisify(execFile)(process.execPath, [
-  cli, '--year', '2025', '--codex-home', home, '--output', output,
+const run = (home, output, ...options) => promisify(execFile)(process.execPath, [
+  cli, '--year', '2025', '--codex-home', home, '--output', output, ...options,
 ], {windowsHide:true, timeout:90000});
 
 async function temporaryDirectory(t) {
@@ -32,6 +32,13 @@ test('rejects incomplete or incorrectly sized browser captures', async () => {
   const wrongSize = Buffer.from(png);
   wrongSize.writeUInt32BE(1024, 16);
   assert.throws(() => validatePng(wrongSize), /incomplete poster/);
+  const corrupted = Buffer.from(png);
+  corrupted[Math.floor(png.length / 2)] ^= 1;
+  assert.throws(() => validatePng(corrupted), /incomplete poster/);
+  const oversizedChunk = Buffer.from(png);
+  oversizedChunk.writeUInt32BE(0xffffffff, 8);
+  assert.throws(() => validatePng(oversizedChunk), /incomplete poster/);
+  assert.throws(() => validatePng(Buffer.concat([png, png])), /incomplete poster/);
   png[0] = 0;
   assert.throws(() => validatePng(png), /incomplete poster/);
 });
@@ -43,6 +50,11 @@ test('the CLI rejects existing or invalid destinations before opening history', 
   await writeFile(output, 'keep');
   await assert.rejects(run(missing, output), /PNG already exists/);
   await assert.rejects(run(missing, join(dir, 'bad.jpg')), /ending in .png/);
+  const target = join(dir, 'fresh.png');
+  for (const option of ['--codex-home=', '--output=', '--browser= ']) {
+    await assert.rejects(run(missing, target, option), /non-empty path/);
+  }
+  await assert.rejects(run(missing, target, '--year=2.025e3'), /year YYYY/);
   assert.equal(await readFile(output, 'utf8'), 'keep');
 });
 
@@ -64,4 +76,11 @@ test('the CLI renders a full-sized poster from a synthetic gzip archive', async 
   const png = await readFile(output);
   validatePng(png);
   assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [1122, 2048]);
+});
+
+test('rejects directories and missing browser paths before accessing a profile', async t => {
+  const dir = await temporaryDirectory(t);
+  assert.throws(() => findBrowser(dir), /executable file/);
+  assert.throws(() => findBrowser(join(dir, 'missing')), /executable file/);
+  assert.equal(findBrowser(process.execPath), process.execPath);
 });

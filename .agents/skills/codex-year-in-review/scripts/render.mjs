@@ -1,16 +1,26 @@
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { accessSync, constants, lstatSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { crc32 } from 'node:zlib';
 import { poster } from './format.mjs';
+
+function isExecutable(file) {
+  try {
+    accessSync(file, constants.X_OK);
+    return statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
 
 export function findBrowser(explicit) {
   if (explicit) {
-    if (existsSync(explicit)) return resolve(explicit);
-    throw new Error('The path passed to --browser does not exist.');
+    if (isExecutable(explicit)) return resolve(explicit);
+    throw new Error('The path passed to --browser must be an executable file.');
   }
   const candidates = [];
   if (process.platform === 'win32') {
@@ -28,23 +38,44 @@ export function findBrowser(explicit) {
       candidates.push(join(dir, name));
     }
   }
-  const path = candidates.find(file => existsSync(file));
+  const path = candidates.find(isExecutable);
   if (!path) throw new Error('A Chromium browser is needed for PNG export. Pass --browser with the path to Chrome, Chromium or Edge.');
   return path;
 }
 
 export function checkOutput(output) {
   if (extname(output).toLowerCase() !== '.png') throw new Error('Choose an output path ending in .png.');
-  if (existsSync(output)) throw new Error('The PNG already exists. Choose a new --output path.');
+  if (lstatSync(output, { throwIfNoEntry: false })) throw new Error('The PNG already exists. Choose a new --output path.');
 }
 
 export function validatePng(png) {
-  // A truncated capture can have the expected dimensions but no final IEND chunk.
-  if (png.length < 40000 || !png.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) ||
-      png.readUInt32BE(16) !== 1122 || png.readUInt32BE(20) !== 2048 ||
-      !png.subarray(-12).equals(Buffer.from('0000000049454e44ae426082', 'hex'))) {
+  const fail = () => {
     throw new Error('The browser produced an incomplete poster. Try a different --browser path.');
+  };
+  if (png.length < 40000 || !png.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) fail();
+
+  // A lost or corrupted section in the middle can leave both the dimensions
+  // and final IEND intact. Walk only complete, checksummed chunks.
+  let hasPixels = false;
+  let offset = 8;
+  while (offset + 12 <= png.length) {
+    const size = png.readUInt32BE(offset);
+    const end = offset + 8 + size;
+    if (end + 4 > png.length ||
+        crc32(png.subarray(offset + 4, end)) !== png.readUInt32BE(end)) fail();
+    const kind = png.toString('latin1', offset + 4, offset + 8);
+    if (offset === 8) {
+      if (kind !== 'IHDR' || size !== 13 ||
+          png.readUInt32BE(16) !== 1122 || png.readUInt32BE(20) !== 2048) fail();
+    } else if (kind === 'IHDR') fail();
+    if (kind === 'IDAT' && size) hasPixels = true;
+    if (kind === 'IEND') {
+      if (size || !hasPixels || end + 4 !== png.length) fail();
+      return;
+    }
+    offset = end + 4;
   }
+  fail();
 }
 
 export async function render(stats, output, browser) {

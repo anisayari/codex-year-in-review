@@ -20,9 +20,14 @@ Defaults to this calendar year, the current folder and CODEX_HOME or ~/.codex.
 The PNG contains aggregate statistics and a pair of safe vocabulary words or time ranges.`);
     return;
   }
+  for (const option of ['codex-home', 'browser', 'output']) {
+    if (values[option] !== undefined && !values[option].trim()) {
+      throw new Error('Provide a non-empty path for --' + option + '.');
+    }
+  }
   const now = new Date();
   const year = Number(values.year ?? now.getFullYear());
-  if (!Number.isInteger(year) || year < 2000 || year > now.getFullYear()) {
+  if ((values.year !== undefined && !/^\d{4}$/.test(values.year)) || year < 2000 || year > now.getFullYear()) {
     throw new Error('Choose the current year or a past year using --year YYYY.');
   }
   const output = resolve(values.output || `codex-year-in-review-${year}.png`);

@@ -29,9 +29,12 @@ export function personalText(input) {
 }
 
 export function countWords(counts, text) {
+  // Check each token once. Retrying an unanchored email regex at each byte
+  // of a pasted URL or binary blob can stall annual scans on a single turn.
   const prose = text.toLowerCase()
     .replace(/\x60\x60\x60[\s\S]*?(?:\x60\x60\x60|$)|~~~[\s\S]*?(?:~~~|$)/g, ' ')
-    .replace(/\x60[^\x60\n]+\x60|https?:\/\/\S+|\S+@\S+|(?:[a-z]:)?[\\/]\S+/g, ' ')
+    .replace(/\x60[^\x60\n]+\x60|https?:\/\/\S+|(?:[a-z]:)?[\\/]\S+/g, ' ')
+    .replace(/\S+/g, token => token.includes('@') ? ' ' : token)
     .replace(/^\s*(?:>|at |const |return |function |import |def |class |[|{[]|(?:warn|error|debug)\b).*$/gim, ' ');
   for (const match of prose.matchAll(/[\p{L}\p{N}_]+/gu)) {
     const word = match[0];

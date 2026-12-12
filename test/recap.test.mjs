@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { zstdCompressSync } from 'node:zlib';
+import { countWords } from '../.agents/skills/codex-year-in-review/scripts/language.mjs';
 import { collect } from '../.agents/skills/codex-year-in-review/scripts/history.mjs';
 import { histogram, poster } from '../.agents/skills/codex-year-in-review/scripts/format.mjs';
 
@@ -507,4 +508,10 @@ test('SQLite-only delayed sends pair in chronological order across imported hist
   const {stats} = await collect(home, year);
   assert.equal(stats.prompts, 1);
   assert.equal(stats.hours[0], 1);
+});
+
+test('large pasted tokens and addresses cannot skew the public vocabulary', () => {
+  const counts = new Map();
+  countWords(counts, 'fix ' + 'A'.repeat(200000) + ' @merci test@example.invalid @review/run continue');
+  assert.deepEqual([...counts], [['fix', 1], ['continue', 1]]);
 });
