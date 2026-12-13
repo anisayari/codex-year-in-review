@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { zstdCompressSync } from 'node:zlib';
 import { countWords } from '../.agents/skills/codex-year-in-review/scripts/language.mjs';
 import { collect } from '../.agents/skills/codex-year-in-review/scripts/history.mjs';
+import { Review } from '../.agents/skills/codex-year-in-review/scripts/metrics.mjs';
 import { histogram, poster } from '../.agents/skills/codex-year-in-review/scripts/format.mjs';
 
 const year = 2025;
@@ -514,4 +515,37 @@ test('large pasted tokens and addresses cannot skew the public vocabulary', () =
   const counts = new Map();
   countWords(counts, 'fix ' + 'A'.repeat(200000) + ' @merci test@example.invalid @review/run continue');
   assert.deepEqual([...counts], [['fix', 1], ['continue', 1]]);
+});
+
+test('repeated prompts preserve one-to-one send matching and strict clock boundaries', () => {
+  const review = new Review(year);
+  const thread = review.thread('repeated');
+  const base = local(3, 0);
+  const items = [];
+  const sends = new Set();
+  for (let n = 0; n < 128; n++) {
+    // Import out of order. Adjacent turns overlap and may finish in reverse.
+    const time = base + (n * 53 % 128) * 60000;
+    for (const [offset, source] of [[0,'event'], [100,'event'], [100,'event'],
+      [5599,'index'], [5600,'index'], [-5500,'index'], [-5499,'message']]) {
+      const item = {time: time + offset, started: time - (n % 3) * 60000, source};
+      review.prompt(thread, item.time, 'continue', item);
+      if (!items.some(old => old.time === item.time ||
+        (old.source !== source && Math.abs(old.time - item.time) < 5500))) items.push(item);
+    }
+    for (const stamp of [time + 5500, time - 5500, time - 30000]) {
+      review.prompt(thread, stamp, 'continue', {source:'history'});
+      sends.add(stamp);
+    }
+  }
+
+  // Small direct reference matching sends chronologically.
+  items.sort((a, b) => a.time - b.time);
+  for (const stamp of [...sends].sort((a, b) => a - b)) {
+    const i = items.findIndex(item => stamp >= item.started - 5500 && stamp < item.time + 5500);
+    if (i !== -1) items.splice(i, 1);
+  }
+  const expected = Array(24).fill(0);
+  for (const time of [...sends, ...items.map(item => item.time)]) expected[new Date(time).getHours()]++;
+  assert.deepEqual(review.finish().hours, expected);
 });

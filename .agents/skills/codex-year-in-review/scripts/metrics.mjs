@@ -38,15 +38,72 @@ const CLOCK_SKEW_MS = 5500;
 
 function promptTimes({items, sends}) {
   if (!sends) return items.map(item => item.time);
-  const pending = items.toSorted((a, b) => a.time - b.time);
+  if (!items.length) return sends;
   const times = [...sends].sort((a, b) => a - b);
-  // Match each send to at most one saved item, regardless of import order.
-  for (const time of times) {
-    const match = pending.findIndex(item =>
-      time >= (item.started || item.time) - CLOCK_SKEW_MS && time < item.time + CLOCK_SKEW_MS);
-    if (match >= 0) pending.splice(match, 1);
+  const count = times.length;
+  // Each consumed slot points to the next available send. Compress paths
+  // when overlapping turns repeatedly search the same range.
+  const next = new Uint32Array(count + 1);
+  function available(i) {
+    while (next[i]) {
+      next[i] = next[next[i]] || next[i];
+      i = next[i];
+    }
+    return i;
   }
-  return times.concat(pending.map(item => item.time));
+
+  // Process the earliest deadline first and use its earliest eligible send.
+  // This is the same pairing as scanning sends and removing the first match,
+  // without rescanning or shifting the remaining items for each send.
+  for (const item of items.toSorted((a, b) => a.time - b.time)) {
+    const earliest = (item.started || item.time) - CLOCK_SKEW_MS;
+    let low = 0;
+    let high = count;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (times[mid] < earliest) low = mid + 1;
+      else high = mid;
+    }
+    const match = available(low);
+    if (match < count && times[match] < item.time + CLOCK_SKEW_MS) {
+      next[match] = available(match + 1);
+    } else {
+      times.push(item.time);
+    }
+  }
+  return times;
+}
+
+function duplicateItem(group, time, source) {
+  // Avoid allocating an index for prompts that occur only once.
+  if (!group.items.length) return false;
+  function remember(stamp, origin) {
+    group.stamps.add(stamp);
+    const key = Math.floor(stamp / CLOCK_SKEW_MS);
+    const bucket = group.buckets.get(key);
+    if (!bucket) group.buckets.set(key, {source: origin, min: stamp, max: stamp});
+    else {
+      bucket.min = Math.min(bucket.min, stamp);
+      bucket.max = Math.max(bucket.max, stamp);
+    }
+  }
+  if (!group.stamps) {
+    group.stamps = new Set();
+    group.buckets = new Map();
+    remember(group.items[0].time, group.items[0].source);
+  }
+  if (group.stamps.has(time)) return true;
+
+  // A bucket is narrower than the duplicate tolerance, so every accepted
+  // item in it has the same source. Only the two neighbors can also overlap.
+  const key = Math.floor(time / CLOCK_SKEW_MS);
+  for (let i = key - 1; i <= key + 1; i++) {
+    const bucket = group.buckets.get(i);
+    if (bucket && bucket.source !== source &&
+        time - bucket.max < CLOCK_SKEW_MS && bucket.min - time < CLOCK_SKEW_MS) return true;
+  }
+  remember(time, source);
+  return false;
 }
 
 function isPersonal(meta, trigger, client) {
@@ -128,8 +185,7 @@ export class Review {
       group.sends.add(time);
       return;
     }
-    if (group.items.some(old => old.time === time ||
-        (old.source !== source && Math.abs(time - old.time) < CLOCK_SKEW_MS))) return;
+    if (duplicateItem(group, time, source)) return;
     if (identity) this.prompts.add(identity);
     if (event) this.prompts.add(event);
     group.items.push({time, started, source});
